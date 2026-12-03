@@ -1,0 +1,31 @@
+# Environments
+venv/
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Generated results (the notebook rewrites these on every run)
+results/*
+!results/.gitkeep
+
+# Packaging output
+*.zip
+dist/
+build/
+
+# Secrets and local settings
+.env
+.env.*
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

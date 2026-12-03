@@ -1,0 +1,17 @@
+[project]
+name = "static-meter-simulation"
+version = "0.3.0"
+description = "MSTS case study: simulation of the measurement chain of static electricity meters"
+requires-python = ">=3.9"
+dependencies = ["numpy", "pandas", "matplotlib"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests", "streamlit_app"]
