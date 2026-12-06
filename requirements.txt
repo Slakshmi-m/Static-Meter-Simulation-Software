@@ -1,7 +1,7 @@
 numpy
+scipy
 pandas
-matplotlib
-streamlit>=1.50
 plotly
+streamlit
 pytest
-jupyter
+nbformat

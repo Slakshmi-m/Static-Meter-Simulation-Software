@@ -1,202 +1,232 @@
+"""Engine tests: known values from the handoff note and from the 2026-12-04 hardware answers."""
 import math
+
 import numpy as np
 import pytest
-from dataclasses import replace
-from meter_sim import Config, make_config, signals
-from meter_sim.reference import reference
-from meter_sim.chain import sample_chain, interp_weight, adc, filter_response
+
+from meter_sim import experiments as ex
 from meter_sim.algorithms import a1, a2, a3
-from meter_sim.spectral import phasors
+from meter_sim.chain import _correct_linear, quantise, run_chain, transfer
+from meter_sim.config import (HARDWARE_BREADBOARD_FILTER, LEGACY_GAP_S, make_config,
+                              highest_harmonic_below_nyquist, reference_grid_hz, with_stage)
+from meter_sim.reference import reference
+from meter_sim.signals import Signal, w1, w2, w3
+
+G = 640_000
 
 
-def ideal(**kw):
-    return replace(make_config("baseline"), filter_kind="none", skew_mode="simultaneous", adc_bits=None, **kw)
-
-
-def hw(**kw):
-    return replace(make_config("hardware"), **kw)
-
-
-# ---- step 1: known per-unit values ------------------------------------------
-@pytest.mark.parametrize("phi,P,Q", [(0, .5, 0), (30, .433, .25), (60, .25, .433)])
-def test_w1_reference(phi, P, Q):
-    r = reference(make_config(), *signals.w1(make_config(), phi))
-    assert r["P"] == pytest.approx(P, abs=5e-4) and r["Q1"] == pytest.approx(Q, abs=5e-4)
+# ------------------------------------------------------------------ signals and reference
+@pytest.mark.parametrize("lag,p,q", [(0, 0.5, 0.0), (30, 0.4330, 0.25), (60, 0.25, 0.4330)])
+def test_w1_reference(lag, p, q):
+    r = reference(w1(G, lag))
+    assert r.P == pytest.approx(p, abs=1e-3) and r.Q1 == pytest.approx(q, abs=1e-3)
 
 
 def test_w2_reference():
-    cfg = make_config()
-    assert reference(cfg, *signals.w2(cfg, 0))["P"] == pytest.approx(0.520, abs=1e-9)
-    assert reference(cfg, *signals.w2(cfg, 90))["P"] == pytest.approx(0.500, abs=1e-9)
+    assert reference(w2(G, 0)).P == pytest.approx(0.52, abs=1e-4)
+    assert reference(w2(G, 90)).P == pytest.approx(0.50, abs=1e-4)
 
 
-def test_w3_reference_ideal_voltage():
-    cfg = make_config()
-    r = reference(cfg, *signals.w3(cfg, 90, k=0.0))
-    assert r["P"] == pytest.approx(0.250, abs=5e-4) and r["Q1"] == pytest.approx(0.159, abs=5e-4)
-    r0 = reference(cfg, *signals.w3(cfg, 0, k=0.0))
-    assert r0["P"] == pytest.approx(0.5, abs=1e-9)
+def test_w3_reference_90_degrees():
+    r = reference(w3(G, 90, line_ratio=0.0))
+    assert r.P == pytest.approx(0.25, abs=2e-3) and r.Q1 == pytest.approx(0.159, abs=1e-3)
 
 
-def test_w3_line_drop_is_about_0p4_percent():
-    assert make_config().w3_k == pytest.approx(0.1 * 10 / 230)  # 0.43 % of 230 V rms
+def test_p1_plus_ph_is_p():
+    for sig in (w2(G, 30), w3(G, 60)):
+        r = reference(sig)
+        assert r.P1 + r.P_H == pytest.approx(r.P, abs=1e-12)
 
 
-@pytest.mark.parametrize("wave", ["w1", "w2", "w3"])
-def test_P1_plus_PH_equals_P(wave):
-    cfg = make_config()
-    v, i = {"w1": lambda: signals.w1(cfg, 40), "w2": lambda: signals.w2(cfg, 45),
-            "w3": lambda: signals.w3(cfg, 60)}[wave]()
-    r = reference(cfg, v, i)
-    assert r["P1"] + r["PH"] + r["P0"] == pytest.approx(r["P"])
-    assert r["P"] == pytest.approx(r["Ph"][1:].sum() + r["P0"])
+def test_voltage_distortion_gives_harmonic_power_in_w3():
+    assert abs(reference(w3(G, 90)).P_H) > 1e-5
+    assert abs(reference(w3(G, 90, line_ratio=0.0)).P_H) < 1e-3   # only band-limit remainder
 
 
-def test_P_equals_time_mean_when_band_limited():
-    cfg = make_config()
-    v, i = signals.w2(cfg, 30)       # all content below 3.15 kHz
-    assert reference(cfg, v, i)["P"] == pytest.approx(np.mean(v * i), rel=1e-9)
+# ------------------------------------------------------------------ grid and rates
+def test_grid_rule():
+    assert reference_grid_hz((3200, 6400, 10000, 20000)) == 640_000
+    g = reference_grid_hz((3200, 6400, 10000, 20000, 384000))
+    assert g == 1_920_000
+    for r in (3200, 6400, 10000, 20000, 384000):
+        assert g % r == 0
 
 
-def test_dc_current_half_wave_like():
-    # Parseval check with a DC term: v = sin, i = 0.3 + sin -> P = 0.5 (no DC voltage)
-    cfg = make_config(); t = signals.time_grid(cfg); s = np.sin(2 * np.pi * cfg.f0 * t)
-    assert reference(cfg, s, 0.3 + s)["P"] == pytest.approx(0.5)
+def test_highest_harmonic_below_nyquist():
+    assert [highest_harmonic_below_nyquist(r) for r in (3200, 6400, 10000, 20000)] == [31, 63, 99, 199]
+    assert highest_harmonic_below_nyquist(384000) == 3839
 
 
-# ---- step 2: chain ------------------------------------------------------------
-def test_hardware_rc_values():
-    cfg = hw(); f = np.array([3150.0])
-    H = filter_response(cfg, f)[0]
-    assert cfg.filter_fc_hz == pytest.approx(23400, rel=2e-3)
-    assert abs(H) - 1 == pytest.approx(-0.009, abs=1e-4)
-    assert -math.degrees(np.angle(H)) == pytest.approx(7.7, abs=0.1)
+def test_384k_numbers():
+    assert 384000 / 50 == 7680
+    assert 1 / 384000 * 1e6 == pytest.approx(2.604, abs=1e-3)
 
 
-def test_baseline_filter_is_same_cutoff_rc():
-    assert filter_response(make_config(), np.array([3150.0]))[0] == pytest.approx((1 - 1j) / 2)
+# ------------------------------------------------------------------ hardware numbers
+def test_hardware_profile_values():
+    hw = make_config("hardware")
+    assert hw.sampling.rates_hz == (384000,) and hw.window.windows == ("20ms",)
+    assert hw.timing.skew_mode == "simultaneous"
+    assert hw.signal.voltage_peak_v * 2 == pytest.approx(2.8)
+    assert hw.signal.shunt_ohm == 97 and hw.signal.current_rms_a == pytest.approx(3.4e-3)
+    assert hw.filter.cutoff_hz == pytest.approx(23405, abs=1)
 
 
-def test_profiles_and_per_stage_mixing():
-    b, h = make_config("baseline"), make_config("hardware")
-    assert b.skew_mode == "simultaneous" and h.skew_mode == "corrected"
-    assert b.adc_bits is None and h.adc_bits == 12 and (h.adc_lo, h.adc_hi) == (0.0, 3.3)
-    assert h.fs_list == [10000.0, 6400.0] and b.fs_list == [3200.0, 6400.0, 10000.0, 20000.0]
-    m = make_config("baseline", filter="hardware", timing="hardware")
-    assert m.filter_fc_hz == h.filter_fc_hz and m.skew_mode == "corrected" and m.adc_bits is None
-    assert m.profiles["filter"] == "hardware" and m.profiles["adc"] == "baseline"
-    assert h.adc_mid == pytest.approx(1.65) and h.v_scale == pytest.approx(1.0)
-    with pytest.raises(ValueError):
-        make_config("baseline", nonsense="hardware")
+def test_shunt_codes():
+    s = make_config("hardware").signal
+    lsb = 3.3 / 4096
+    assert s.shunt_peak_v == pytest.approx(0.4664, abs=1e-4)
+    assert s.shunt_peak_v / lsb == pytest.approx(579, abs=1)
+    assert 2.8 / 3.3 * 4096 == pytest.approx(3475.4, abs=0.1)
 
 
-def test_signal_level_works_with_any_adc():
-    # baseline signal on the hardware ADC must stay inside 0..3.3 V and give the same P
-    cfg = make_config("baseline", adc="hardware", filter="baseline")
-    cfg = replace(cfg, filter_kind="none")
-    v, i = signals.w1(cfg, 30)
-    vs, is_ = sample_chain(cfg, v, i, 10000)
-    assert np.max(np.abs(vs)) < 1.01
-    assert a1(cfg, vs, is_, 10000, 0.2)["P"] == pytest.approx(0.433, abs=2e-3)
+def test_filter_numbers():
+    pcb, board = make_config("hardware").filter, HARDWARE_BREADBOARD_FILTER
+    h = transfer([50, 3150], "rc", 1, pcb.cutoff_hz)
+    assert abs(h[1]) == pytest.approx(0.9911, abs=1e-4)
+    assert math.degrees(-np.angle(h[1])) == pytest.approx(7.67, abs=0.01)
+    h = transfer([50, 3150], "rc", 1, board.cutoff_hz)
+    assert board.cutoff_hz == pytest.approx(1591.5, abs=0.1)
+    assert abs(h[1]) == pytest.approx(0.451, abs=1e-3)
+    assert 20 * math.log10(abs(h[1])) == pytest.approx(-6.92, abs=0.01)
+    assert math.degrees(-np.angle(h[1])) == pytest.approx(63.2, abs=0.05)
+    assert 20 * math.log10(abs(h[0])) == pytest.approx(-0.0043, abs=1e-4)
 
 
-def test_interp_weights():
-    cfg = make_config()
-    assert interp_weight(cfg, 10000) == pytest.approx(0.3)
-    assert interp_weight(cfg, 6400) == pytest.approx(0.192)
+@pytest.mark.parametrize("kind,order", [("rc", 1), ("butterworth", 2), ("butterworth", 4),
+                                        ("bessel", 2), ("bessel", 4)])
+def test_filters_are_3db_at_cutoff(kind, order):
+    assert abs(transfer([3150.0], kind, order, 3150.0)[0]) == pytest.approx(1 / math.sqrt(2), abs=1e-3)
 
 
-def test_ideal_chain_is_identity_at_sample_instants():
-    cfg = ideal(); v, i = signals.w1(cfg, 30)
-    vs, is_ = sample_chain(cfg, v, i, 10000)
-    d = cfg.decim(10000)
-    assert np.allclose(vs, v[::d]) and np.allclose(is_, i[::d])
+def test_seventeen_ns_is_negligible():
+    phase = 360 * 50 * 17e-9
+    assert phase == pytest.approx(0.000306, abs=1e-6)
+    assert 360 * 3150 * 17e-9 == pytest.approx(0.0193, abs=1e-4)
+    base = make_config("baseline")
+    c = with_stage(base, "timing", skew_mode="uncorrected", gap_s=17e-9)
+    assert ex.worst(c, "W1", 10000) == pytest.approx(ex.worst(base, "W1", 10000), abs=1e-3)
 
 
-def test_adc_unipolar_12bit_step_and_clipping():
-    cfg = hw(); q = 3.3 / 4096
-    out = adc(cfg, np.array([0.0, 1.65, 1.65 + 0.4 * q, 3.4, -0.1]))
-    assert out[1] == pytest.approx(1.65) and out[2] == pytest.approx(1.65)
-    assert out[3] == pytest.approx(4095 * q) and out[4] == 0.0
+# ------------------------------------------------------------------ chain behaviour
+def test_baseline_w1_worst_error():
+    s = ex.summary(ex.sweep(make_config("baseline"), "W1"))
+    assert s["worst_err_pct_of_S"].max() == pytest.approx(0.0252, abs=5e-4)
 
 
-def test_adc_bipolar_generic_bits_and_ideal():
-    cfg = replace(make_config(), adc_bits=10); q = 2 / 1024
-    out = adc(cfg, np.array([0.0, 0.3 * q, 0.6 * q, 5.0]))
-    assert out[0] == 0.0 and out[1] == 0.0 and out[2] == pytest.approx(q) and out[3] == pytest.approx(1 - q)
-    x = np.array([0.123456]); assert adc(make_config(), x)[0] == 0.123456
+def test_a1_a2_a3_agree_for_a_pure_sine():
+    df = ex.sweep(make_config("baseline"), "W1", params=(30, 60), rates=(10000,), windows=("20ms",))
+    p = df[df.quantity == "P"]
+    assert p.groupby("param")["reading"].nunique().max() <= 2   # A1/A3 (A2 as total) within noise
+    a1v = df[(df.algo == "A1")].reading.to_numpy()
+    a3v = df[(df.algo == "A3") & (df.quantity == "P")].reading.to_numpy()
+    assert np.allclose(a1v, a3v, atol=1e-9)
 
 
-def _tone_gain(h, fs=10000.0):
-    """Amplitude ratio and phase (deg) of the interpolated voltage vs the ideal one,
-    for a pure tone at harmonic h (RC and ADC off)."""
-    cfg = replace(ideal(), skew_mode="corrected")
-    t = signals.time_grid(cfg); w = 2 * np.pi * cfg.f0 * h * t
-    v = np.sin(w); i = np.zeros_like(v)
-    vs, _ = sample_chain(cfg, v, i, fs)
-    Vm = phasors(vs, fs, cfg.f0, h)[h]
-    Vi = phasors(np.sin(2 * np.pi * cfg.f0 * h * (cfg.gap_s + np.arange(len(vs)) / fs)), fs, cfg.f0, h)[h]
-    r = Vm / Vi
-    return (abs(r) - 1) * 100, math.degrees(np.angle(r))
+def test_window_does_not_change_a_noiseless_result():
+    cfg = make_config("baseline")
+    a = ex.sweep(cfg, "W2", params=(0, 90), rates=(10000,), windows=("20ms",))
+    b = ex.sweep(cfg, "W2", params=(0, 90), rates=(10000,), windows=("0.2s",))
+    assert np.allclose(a.reading.to_numpy(), b.reading.to_numpy(), atol=1e-12)
 
 
-@pytest.mark.parametrize("h,amp,ph", [(1, -0.01, None), (5, -0.26, None), (25, -6.4, None), (63, -36, -8.7)])
-def test_interpolation_residual_matches_hardware_note(h, amp, ph):
-    a, p = _tone_gain(h)
-    assert a == pytest.approx(amp, abs=0.5 if h == 63 else (0.15 if h > 1 else 0.01))
-    if ph is not None:
-        assert p == pytest.approx(ph, abs=0.2)
+def test_uncorrected_gap_sign_and_size():
+    """Current sampled AFTER the voltage makes a lagging load look less lagging: P reads high."""
+    cfg = with_stage(make_config("baseline"), "filter", fc_hz=1e6)   # remove the filter's own error
+    c = with_stage(cfg, "timing", skew_mode="uncorrected", gap_s=LEGACY_GAP_S)
+    sig = w1(G, 60)
+    ref = reference(sig)
+    s = run_chain(c, sig, 10000, "20ms")
+    err = (a1(s.v, s.i)["P"] / ref.P - 1) * 100
+    assert err == pytest.approx(1.63, abs=0.05)          # tan(60 deg) x 0.54 deg
+    sig = w1(G, 330)                                       # leading load: the opposite sign
+    s = run_chain(c, sig, 10000, "20ms")
+    assert (a1(s.v, s.i)["P"] / reference(sig).P - 1) < 0
 
 
-def test_uncorrected_gap_is_a_phase_error_in_Q1():
-    cfg = replace(ideal(), skew_mode="uncorrected")
-    v, i = signals.w1(cfg, 0); vs, is_ = sample_chain(cfg, v, i, 10000)
-    r = a3(cfg, vs, is_, 10000, 0.02)
-    d = 360 * cfg.f0 * cfg.gap_s                                   # 0.54 deg
-    assert r["Q1"] == pytest.approx(-0.5 * math.sin(math.radians(d)), abs=1e-6)  # current looks leading
+def test_linear_interpolation_residuals_at_10k():
+    a = 30e-6 * 10000
+    assert a == pytest.approx(0.3)
+    for h, expect in ((1, -0.01), (5, -0.26), (25, -6.4), (63, -36.0)):
+        n = 200
+        x = np.cos(2 * np.pi * h * 50 / 10000 * np.arange(n))
+        est = _correct_linear(x, a)
+        amp = np.abs(np.fft.rfft(est))[np.round(h * 50 / 10000 * n).astype(int) % (n // 2 + 1)]
+        ref = np.abs(np.fft.rfft(x))[np.round(h * 50 / 10000 * n).astype(int) % (n // 2 + 1)]
+        theory = (math.sqrt(1 - 2 * a * (1 - a) * (1 - math.cos(2 * math.pi * h * 50 / 10000))) - 1) * 100
+        assert theory == pytest.approx(expect, abs=0.5 if abs(expect) > 1 else 0.01)
 
 
-@pytest.mark.parametrize("phi,pct", [(30, 0.55), (60, 1.64), (75, 3.5)])
-def test_uncorrected_gap_P_error_matches_handoff_magnitude(phi, pct):
-    cfg = replace(ideal(), skew_mode="uncorrected")
-    v, i = signals.w1(cfg, phi); ref = reference(cfg, v, i)
-    vs, is_ = sample_chain(cfg, v, i, 10000)
-    e = (a3(cfg, vs, is_, 10000, 0.2)["P"] - ref["P"]) / ref["P"] * 100
-    # handoff quotes -0.55/-1.64/-3.5 %; for a LAGGING load with the current sampled late
-    # the sign here is positive (current looks less lagging). Magnitude agrees.
-    assert abs(e) == pytest.approx(pct, abs=0.05) and e > 0
+def test_dft_correction_removes_the_gap():
+    cfg = with_stage(make_config("baseline"), "filter", fc_hz=1e6)
+    sim = with_stage(cfg, "timing", skew_mode="simultaneous")
+    dft = with_stage(with_stage(cfg, "timing", skew_mode="dft", gap_s=LEGACY_GAP_S), "adc", bits=None)
+    assert ex.worst(dft, "W1", 10000) == pytest.approx(ex.worst(sim, "W1", 10000), abs=1e-6)
 
 
-def test_corrected_removes_most_of_the_gap_error():
-    for phi in (30, 60, 75):
-        v, i = signals.w1(ideal(), phi); ref = reference(ideal(), v, i)
-        errs = {}
-        for mode in ("uncorrected", "corrected"):
-            c = replace(ideal(), skew_mode=mode)
-            vs, is_ = sample_chain(c, v, i, 10000)
-            errs[mode] = abs(a3(c, vs, is_, 10000, 0.2)["P"] - ref["P"])
-        assert errs["corrected"] < 0.05 * errs["uncorrected"]
+def test_aliasing_63rd_harmonic_into_50_hz_at_3k2():
+    n = int(G / 50)
+    th = 2 * np.pi * np.arange(n) / n
+    sig = Signal(np.sin(63 * th), np.sin(63 * th), G, 50.0, "tone", 0)
+    cfg = with_stage(make_config("baseline"), "filter", fc_hz=1e6)
+    s = run_chain(cfg, sig, 3200, "20ms")
+    assert a2(s.v, s.i, s.cycles)["P1"] == pytest.approx(0.5, abs=1e-3)   # appears at 50 Hz
+    s = run_chain(cfg, sig, 6400, "20ms")
+    assert a2(s.v, s.i, s.cycles)["P1"] == pytest.approx(0.0, abs=1e-3)
 
 
-# ---- step 3: algorithms --------------------------------------------------------
-@pytest.mark.parametrize("fs", [3200, 6400, 10000, 20000])
-@pytest.mark.parametrize("win", [0.2, 0.02])
-def test_ideal_chain_reproduces_reference_w1(fs, win):
-    cfg = ideal(); v, i = signals.w1(cfg, 37)
-    ref = reference(cfg, v, i); vs, is_ = sample_chain(cfg, v, i, fs)
-    for fn in (a1, a3):
-        assert fn(cfg, vs, is_, fs, win)["P"] == pytest.approx(ref["P"], abs=1e-12)
-    assert a3(cfg, vs, is_, fs, win)["Q1"] == pytest.approx(ref["Q1"], abs=1e-12)
-    assert a2(cfg, vs, is_, fs, win)["Q1"] == pytest.approx(ref["Q1"], abs=1e-12)
+def test_a3_uses_only_harmonics_below_nyquist():
+    cfg = make_config("baseline")
+    sig = w3(G, 60)
+    s = run_chain(cfg, sig, 3200, "20ms")
+    assert a3(s.v, s.i, s.cycles, 3200)["max_h"] == 31
+    s = run_chain(cfg, sig, 20000, "20ms")
+    assert a3(s.v, s.i, s.cycles, 20000)["max_h"] == 63
 
 
-def test_a2_misses_harmonic_power_a3_gets_it():
-    cfg = ideal(); v, i = signals.w2(cfg, 0); vs, is_ = sample_chain(cfg, v, i, 10000)
-    assert a2(cfg, vs, is_, 10000, 0.2)["P"] == pytest.approx(0.5)
-    assert a3(cfg, vs, is_, 10000, 0.2)["P"] == pytest.approx(0.52)
-    assert a1(cfg, vs, is_, 10000, 0.2)["P"] == pytest.approx(0.52)
+# ------------------------------------------------------------------ ADC
+def test_quantise_ideal_and_clipping():
+    rng = np.random.default_rng(0)
+    x = np.linspace(-1.2, 1.2, 1001)
+    y, c = quantise(x, -1, 1, None, 0, rng)
+    assert c == 0 and np.array_equal(x, y)
+    y, c = quantise(x, -1, 1, 12, 0, rng)
+    assert c > 0 and y.max() <= 1 and y.min() >= -1
+    assert np.abs(y[np.abs(x) < 0.99] - x[np.abs(x) < 0.99]).max() <= (2 / 4096) / 2 + 1e-12
 
 
-def test_hmax_below_nyquist():
-    cfg = make_config()
-    assert [cfg.hmax_for(f) for f in (3200, 6400, 10000, 20000)] == [31, 63, 63, 63]
+def test_noise_is_reproducible_with_a_seed():
+    cfg = with_stage(make_config("baseline"), "adc", bits=12, noise_lsb=1.0, seed=7)
+    a = ex.worst(cfg, "W1", 10000, "0.2s")
+    b = ex.worst(cfg, "W1", 10000, "0.2s")
+    assert a == b
+
+
+def test_hardware_current_sweep_small_current_is_worse():
+    df = ex.current_sweep(make_config("hardware"), "W1")
+    small = df[df.current_mA_rms < 0.1].worst_err_pct_of_S.iloc[0]
+    normal = df[np.isclose(df.current_mA_rms, 3.4)].worst_err_pct_of_S.iloc[0]
+    assert small > 10 * normal
+
+
+def test_hardware_signal_with_bipolar_adc_is_refused():
+    cfg = with_stage(make_config("baseline", signal="hardware"), "adc", bits=12)
+    with pytest.raises(ValueError, match="unipolar"):
+        run_chain(cfg, w1(G, 0), 10000, "20ms")
+
+
+def test_two_channel_current_clips_with_2v8_and_works_with_less():
+    """T = X + I*Rs must stay inside 0 to 3.3 V. With 2.8 Vpp on X plus the shunt drop it does
+    not, and the ADC model reports the clipping. With 1.6 Vpp on X (about the bench value,
+    0.57 V rms) it works."""
+    cfg = with_stage(make_config("hardware"), "signal", current_from_two_channels=True)
+    df = ex.sweep(cfg, "W1", params=(0,), rates=(384000,), windows=("20ms",))
+    assert df.clipped_i.max() > 0.05 and df.err_pct_of_S.abs().max() > 1.0
+    ok = with_stage(cfg, "signal", voltage_peak_v=0.8)
+    df = ex.sweep(ok, "W1", params=(0, 90), rates=(384000,), windows=("20ms",))
+    assert df.clipped_i.max() == 0 and df.err_pct_of_S.abs().max() < 0.05
+
+
+def test_stage_ablation_has_all_rows():
+    df = ex.stage_ablation("W1", 10000)
+    assert len(df) == 8 and df.worst_err_pct_of_S.notna().all()

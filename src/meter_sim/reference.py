@@ -1,12 +1,39 @@
-"""'True' values: the raw 640 kS/s signal, band-limited to f_band, no filter/skew/ADC."""
+"""True ("reference") values, computed on the fine reference grid and band-limited.
+
+The true value is the power carried by the harmonics up to ``band_hz`` (3.15 kHz = 63rd
+harmonic). Our meters only claim to measure that band, so power above it is not "true".
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
 import numpy as np
-from .config import Config
-from .spectral import phasors, power_from_phasors
+
+from .signals import Signal
+from .spectral import band_rms, harmonic_power
 
 
-def reference(cfg: Config, v: np.ndarray, i: np.ndarray) -> dict:
-    """v, i: per-unit arrays on the reference grid (whole mains cycles). Returns
-    P, Q1, P1, PH, P0, S and per-harmonic Ph/Qh (index 0 = DC, 1..h_max)."""
-    V = phasors(v, cfg.fs_ref, cfg.f0, cfg.h_max)
-    I = phasors(i, cfg.fs_ref, cfg.f0, cfg.h_max)
-    return power_from_phasors(V, I, cfg.include_dc)
+@dataclass(frozen=True)
+class Reference:
+    P: float          # total active power in the band (DC + harmonics)
+    P1: float         # fundamental active power
+    Q1: float         # fundamental reactive power
+    P_H: float        # harmonic active power (P - P1 - DC part)
+    P_dc: float
+    S: float          # apparent power Vrms * Irms in the band
+    Ph: np.ndarray    # P_h, h = 1 ...
+    Qh: np.ndarray
+    max_h: int
+
+    def band(self, band_hz: float, mains_hz: float = 50.0):
+        h = int(band_hz // mains_hz)
+        return float(self.P_dc + self.Ph[:h].sum())
+
+
+def reference(sig: Signal, band_hz: float = 3150.0) -> Reference:
+    max_h = int(band_hz // sig.mains_hz)
+    p_dc, ph, qh = harmonic_power(sig.v, sig.i, 1, max_h)
+    s = band_rms(sig.v, 1, max_h) * band_rms(sig.i, 1, max_h)
+    return Reference(P=float(p_dc + ph.sum()), P1=float(ph[0]), Q1=float(qh[0]),
+                     P_H=float(ph[1:].sum() + p_dc), P_dc=float(p_dc), S=float(s),
+                     Ph=ph, Qh=qh, max_h=max_h)

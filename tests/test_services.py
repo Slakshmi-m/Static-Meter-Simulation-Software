@@ -1,90 +1,90 @@
-"""The calls the UI makes (meter_sim.services): configuration building, validation, result shapes."""
+"""Service-layer tests: request in, JSON-safe result out, readable errors."""
+import json
+
 import pytest
+
 from meter_sim import services as sv
-from meter_sim.services import InvalidConfig
-
-HW = {"profile": "hardware"}
 
 
-def test_options():
-    o = sv.options()
-    assert o["waves"] == ["W1", "W2", "W3"] and 10000 in o["fs_choices"] and o["params"]["W3"][-1] == 120
+def _json(x):
+    return json.dumps(x)
 
 
-def test_resolve_profiles_and_mixing():
-    assert sv.resolved(HW)["skew_mode"] == "corrected"
-    d = sv.resolved({"profile": "baseline", "stages": {"filter": "hardware", "timing": "hardware"}})
-    assert d["filter_fc_hz"] == pytest.approx(23405, rel=1e-3) and d["skew_mode"] == "corrected"
-    assert d["profiles"]["adc"] == "baseline" and d["adc_bits"] is None
-    assert sv.resolved({"profile": "hardware", "overrides": {"ideal_adc": True}})["adc_bits"] is None
-    assert sv.resolved({"profile": "baseline", "overrides": {"adc_bits": 14}})["adc_bits"] == 14
-    assert sv.resolved({"overrides": {"gap_s": None, "skew_mode": None}})["skew_mode"] == "simultaneous"   # None = not set
+def test_describe_config_hardware_shows_new_values():
+    d = sv.describe_config({"stages": {"all": "hardware"}})
+    text = " ".join(str(r) for r in d["rows"])
+    assert "384 kS/s" in text and "1920 kS/s" in text and "2.8 Vpp" in text and "97 \u03a9" in text
+    assert d["grid_kSps"] == 1920
 
 
-@pytest.mark.parametrize("req,text", [
-    ({"overrides": {"fs_list": [7000]}}, "divide"),             # does not divide 640 kS/s
-    ({"overrides": {"windows_s": [0.15]}}, "whole number of mains cycles"),
-    ({"overrides": {"fs_list": [100]}}, "below 2"),
-    ({"overrides": {"level_v": 5}}, "outside the allowed range"),
-    ({"overrides": {"gap_s": 0.005}}, "outside the allowed range"),
-    ({"overrides": {"adc_bits": "abc"}}, "not a number"),
-    ({"overrides": {"skew_mode": "sideways"}}, "choose from"),
-    ({"overrides": {"nonsense": 1}}, "unknown override"),
-    ({"profile": "nonsense"}, "unknown profile"),
-    ({"stages": {"nostage": "hardware"}}, "unknown stage")])
-def test_bad_config_raises_readable_error(req, text):
-    with pytest.raises(InvalidConfig, match=text):
-        sv.build_config(req)
+def test_describe_config_baseline_grid_is_640():
+    assert sv.describe_config({"stages": {"all": "baseline"}})["grid_kSps"] == 640
 
 
-def test_reference_known_values():
-    r = sv.reference_values({"wave": "W1", "param": 30})
-    assert r["P"] == pytest.approx(0.433, abs=5e-4) and r["Q1"] == pytest.approx(0.25, abs=5e-4)
-    assert r["P1"] + r["PH"] + r["P0"] == pytest.approx(r["P"])
-    assert sv.reference_values({"wave": "W2", "param": 0})["P"] == pytest.approx(0.52)
-    r = sv.reference_values({"wave": "W3", "param": 90, "overrides": {"w3_line_R_ohm": 0}})
-    assert r["P"] == pytest.approx(0.25, abs=5e-4) and r["Q1"] == pytest.approx(0.159, abs=5e-4)
+def test_mixed_profiles_per_stage():
+    cfg = sv.build_config({"stages": {"all": "baseline", "filter": "hardware"}})
+    assert cfg.sources["filter"] == "hardware" and cfg.sources["adc"] == "baseline"
+    assert cfg.filter.cutoff_hz == pytest.approx(23405, abs=1)
 
 
-def test_waveform_shape():
-    w = sv.waveform({"wave": "W2", "param": 0, "cycles": 2, "max_points": 400})
-    assert len(w["t_ms"]) == len(w["v"]) == len(w["i"]) <= 800 and w["t_ms"][-1] < 40.1
+def test_tuning_changes_the_config():
+    cfg = sv.build_config({"tune": {"skew_mode": "linear", "gap_us": 30, "bits": 14,
+                                    "filter_kind": "bessel", "filter_order": 4,
+                                    "cutoff_hz": 4000, "rates_kSps": [10, 384]}})
+    assert cfg.timing.skew_mode == "linear" and cfg.timing.gap_s == pytest.approx(30e-6)
+    assert cfg.adc.bits == 14 and cfg.filter.kind == "bessel" and cfg.filter.cutoff_hz == 4000
+    assert cfg.sampling.rates_hz == (10000, 384000)
 
 
-def test_chain_samples_modes():
-    s = sv.chain_samples({**HW, "wave": "W1", "param": 30, "fs": 10000, "n_samples": 12})
-    assert s["interpolation_weight"] == pytest.approx(0.3) and len(s["v_sampled"]) == 12
-    assert s["t_current_ms"][0] == pytest.approx(0.03)
-    s = sv.chain_samples({"wave": "W1", "param": 30, "fs": 10000, "n_samples": 12})
-    assert s["t_current_ms"][1] == pytest.approx(0.1) and s["interpolation_weight"] == 0
+@pytest.mark.parametrize("req,msg", [
+    ({"stages": {"filter": "nonsense"}}, "baseline or hardware"),
+    ({"stages": {"warp": "baseline"}}, "unknown stage"),
+    ({"tune": {"bits": 99}}, "between"),
+    ({"tune": {"gap_us": -1}}, "between"),
+    ({"tune": {"skew_mode": "sideways"}}, "skew_mode"),
+    ({"tune": {"colour": 1}}, "unknown setting"),
+    ({"tune": {"windows": ["3s"]}}, "windows"),
+    ({"wave": "W9"}, "unknown waveform"),
+])
+def test_bad_requests_give_readable_errors(req, msg):
+    with pytest.raises(sv.RequestError, match=msg):
+        sv.error_table(req) if "wave" in req else sv.describe_config(req)
 
 
-def test_case_nan_becomes_none():
-    r = sv.case({**HW, "wave": "W1", "param": 90, "fs": 10000, "window_s": 0.2})
-    rows = {(x["algorithm"], x["quantity"]): x for x in r["results"]}
-    assert rows[("A3", "P")]["err_pct"] is None and abs(rows[("A3", "P")]["err_S_pct"]) < 0.05
-    assert rows[("A1", "Q1")]["reading"] is None
+def test_engine_errors_become_request_errors():
+    with pytest.raises(sv.RequestError, match="unipolar"):
+        sv.error_table({"wave": "W1", "stages": {"signal": "hardware"}, "tune": {"bits": 12}})
+    with pytest.raises(sv.RequestError, match="reference grid"):
+        sv.waveform_view({"wave": "W1", "rate_kSps": 7.123})
 
 
-def test_sweep_hardware_matches_notebook():
-    r = sv.sweep({**HW, "wave": "W1", "fs_list": [10000], "windows_s": [0.2], "algorithms": ["A3"]})
-    s = {(x["quantity"], x["fs"]): x for x in r["summary"]}
-    assert s[("P", 10000.0)]["max_abs_err_S_pct"] == pytest.approx(0.0081, abs=5e-4) and len(r["rows"]) == 48
+def test_every_view_is_json_safe():
+    base = {"wave": "W3", "stages": {"all": "baseline"}, "rate_kSps": 10, "param": 60}
+    for fn in (sv.waveform_view, sv.error_table, sv.ablation, sv.profile_comparison,
+               sv.skew_view, sv.filter_view, sv.cutoff_view, sv.adc_view, sv.current_view,
+               sv.harmonic_view, sv.filter_response):
+        out = fn(base)
+        _json(out)
+        assert out
 
 
-def test_sweep_w3_runs():
-    r = sv.sweep({"wave": "W3", "fs_list": [10000], "windows_s": [0.02], "algorithms": ["A1", "A3"]})
-    assert len(r["rows"]) == 6 * 2 * 2 and r["param_name"] == "firing angle, deg"
+def test_error_table_baseline_w1_has_the_known_number():
+    out = sv.error_table({"wave": "W1", "stages": {"all": "baseline"}})
+    cols = out["summary"]["columns"]
+    i = cols.index("worst_err_pct_of_S")
+    assert max(r[i] for r in out["summary"]["rows"]) == pytest.approx(0.0252, abs=5e-4)
 
 
-def test_ablation_and_skew_modes():
-    a = sv.ablation(HW)
-    assert a["stages"][0] == "ideal" and a["values"][0][0] == pytest.approx(0, abs=1e-9)
-    assert max(a["values"][2]) > 0.9 and max(a["values"][3]) < 0.05
-    e = {(x["mode"], x["phase_deg"]): x["err_pct"] for x in sv.skew_modes({"profile": "baseline", "fs": 10000})["rows"]}
-    assert e[("uncorrected", 60)] > 1.5 and abs(e[("corrected", 60)]) < 0.1
+def test_waveform_view_reports_samples_per_cycle():
+    out = sv.waveform_view({"wave": "W1", "param": 30, "rate_kSps": 6.4,
+                            "stages": {"all": "baseline"}})
+    assert out["samples_per_cycle"] == 128 and len(out["v"]) == 128
 
 
-def test_compare():
-    r = sv.compare({"wave": "W1", "configs": {"baseline": {"profile": "baseline"}, "hardware": HW}})
-    assert set(r["summaries"]) == {"baseline", "hardware"}
+def test_stage_labels_show_values():
+    lab = sv.stage_labels()
+    assert "3.2, 6.4, 10, 20 kS/s" == lab["sampling"]["baseline"] and "384 kS/s" == lab["sampling"]["hardware"]
+    assert "6.8 nF" in lab["filter"]["hardware"] and "3.15 kHz" in lab["filter"]["baseline"]
+    assert "12-bit" in lab["adc"]["hardware"] and "ideal" in lab["adc"]["baseline"]
+    assert "97" in lab["signal"]["hardware"] and "2.8 Vpp" in lab["signal"]["hardware"]
+    assert set(lab) == {"signal", "sampling", "timing", "adc", "filter", "window"}

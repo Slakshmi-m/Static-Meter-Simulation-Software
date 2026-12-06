@@ -1,13 +1,22 @@
-"""Error = (reading - true)/true x 100, plus error as a share of apparent power S."""
-import numpy as np
-from .config import Config
+"""Error measures. error % = (reading - true) / true * 100.
+
+Where the true value is near zero (P at 90/270 degrees, Q1 at 0/180 degrees) that ratio blows
+up, so the error is also given as a share of the apparent power S. The +/-0.5 % limit is a
+yardstick from the reference paper (EN 50470-3 has not been read).
+"""
+from __future__ import annotations
+
+LIMIT_PCT = 0.5
+NEAR_ZERO = 0.01      # |true| < 1 % of S counts as near zero
 
 
-def err_pct(cfg: Config, reading, true, S):
-    if not np.isfinite(reading) or abs(true) < cfg.near_zero_rel_S * S:
-        return float("nan")
-    return (reading - true) / true * 100.0
+def error_pct(reading: float, true: float) -> float:
+    return float("nan") if abs(true) < 1e-12 else (reading - true) / true * 100.0
 
 
-def err_S_pct(reading, true, S):
-    return (reading - true) / S * 100.0 if np.isfinite(reading) else float("nan")
+def error_pct_of_s(reading: float, true: float, s: float) -> float:
+    return float("nan") if s < 1e-12 else (reading - true) / s * 100.0
+
+
+def is_near_zero(true: float, s: float) -> bool:
+    return abs(true) < NEAR_ZERO * s

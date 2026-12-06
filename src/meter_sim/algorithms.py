@@ -1,35 +1,30 @@
-"""A1 mean(v*i); A2 fundamental only; A3 DFT harmonic sum. Inputs are per-unit sample
-arrays at rate fs; the window is the first window_s seconds."""
+"""The three power algorithms.
+
+A1  P = mean(v * i)                                  total active power, no harmonic split
+A2  fundamental only: DFT bin of 50 Hz               P1, Q1
+A3  sum of per-harmonic powers (plus DC)             P, P1, Q1, P_H, per-harmonic P_h, Q_h
+"""
+from __future__ import annotations
+
 import numpy as np
-from .config import Config
-from .spectral import phasors, power_from_phasors
 
-NAN = float("nan")
-
-
-def _window(cfg, v, i, fs, window_s):
-    n = int(round(window_s * fs))
-    return v[:n], i[:n]
+from .config import highest_harmonic_below_nyquist
+from .spectral import harmonic_power
 
 
-def a1(cfg: Config, v, i, fs, window_s):
-    v, i = _window(cfg, v, i, fs, window_s)
-    return dict(P=float(np.mean(v * i)), Q1=NAN, P1=NAN, PH=NAN)
+def a1(v: np.ndarray, i: np.ndarray) -> dict:
+    return {"P": float(np.mean(v * i))}
 
 
-def _dft(cfg, v, i, fs, window_s, hmax):
-    v, i = _window(cfg, v, i, fs, window_s)
-    return power_from_phasors(phasors(v, fs, cfg.f0, hmax), phasors(i, fs, cfg.f0, hmax), cfg.include_dc)
+def a2(v: np.ndarray, i: np.ndarray, cycles: int) -> dict:
+    _, ph, qh = harmonic_power(v, i, cycles, 1)
+    return {"P1": float(ph[0]), "Q1": float(qh[0])}
 
 
-def a2(cfg: Config, v, i, fs, window_s):
-    r = _dft(cfg, v, i, fs, window_s, 1)
-    return dict(P=r["P1"], Q1=r["Q1"], P1=r["P1"], PH=0.0)
-
-
-def a3(cfg: Config, v, i, fs, window_s):
-    r = _dft(cfg, v, i, fs, window_s, cfg.hmax_for(fs))
-    return dict(P=r["P"], Q1=r["Q1"], P1=r["P1"], PH=r["PH"])
-
-
-ALGORITHMS = {"A1": a1, "A2": a2, "A3": a3}
+def a3(v: np.ndarray, i: np.ndarray, cycles: int, rate_hz: float, mains_hz: float = 50.0,
+       band_hz: float = 3150.0) -> dict:
+    """Harmonics up to the band limit, but only those below Nyquist."""
+    max_h = min(int(band_hz // mains_hz), highest_harmonic_below_nyquist(rate_hz, mains_hz))
+    p_dc, ph, qh = harmonic_power(v, i, cycles, max_h)
+    return {"P": float(p_dc + ph.sum()), "P1": float(ph[0]), "Q1": float(qh[0]),
+            "P_H": float(p_dc + ph[1:].sum()), "Ph": ph, "Qh": qh, "max_h": max_h}

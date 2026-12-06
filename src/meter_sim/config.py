@@ -1,143 +1,191 @@
-"""Every parameter of the simulation lives here. Nothing else hard-codes a number.
+"""All parameters of the simulation, in one place.
 
-Two profiles, selectable per stage:
-  baseline  our own parameters, chosen from the literature
-  hardware  the hardware team's values (for comparison, not for replication)
-Stages: signal, rates, timing, adc, filter, window.
-    make_config()                                  -> all baseline
-    make_config("hardware")                        -> all hardware
-    make_config("baseline", filter="hardware")     -> baseline, but the board's RC filter
-Individual fields can still be overridden with dataclasses.replace(cfg, field=...).
+Two profiles exist:
 
-Status tags: [HW] hardware team, [DEC] project decision, [ASSUMED] placeholder.
+* ``baseline``  - our own choices, taken from research papers.
+* ``hardware``  - the values given by the hardware team (kept as a comparison option).
+
+The chain has six stages. Every stage can be taken from either profile on its own, e.g.
+``make_config("baseline", filter="hardware")`` is the baseline with the board's RC filter.
 """
-from dataclasses import dataclass, field, replace
-from typing import List, Optional
+from __future__ import annotations
+
 import math
+from dataclasses import dataclass, field, replace
 
-STAGES = ("signal", "rates", "timing", "adc", "filter", "window")
-SKEW_MODES = ("simultaneous", "corrected", "uncorrected")
+STAGES = ("signal", "sampling", "timing", "adc", "filter", "window")
+PROFILES = ("baseline", "hardware")
 
-_HW_R, _HW_C = 1000.0, 6.8e-9        # [HW] RC filter on the board
-
-PROFILES = {
-    "baseline": {
-        # level = fundamental peak as a fraction of the ADC half-range (swept later); 0.8 is [ASSUMED]
-        "signal": dict(level_v=0.8, level_i=0.8),
-        "rates": dict(fs_list=[3200.0, 6400.0, 10000.0, 20000.0]),                  # [DEC]
-        "timing": dict(skew_mode="simultaneous", gap_s=30e-6),                      # gap = sensitivity study
-        "adc": dict(adc_lo=-1.0, adc_hi=1.0, adc_bits=None, adc_round=True),         # normalised, ideal first
-        "filter": dict(filter_kind="rc", filter_order=1, filter_fc_hz=3150.0),       # [ASSUMED] cutoff = band edge; also try ~4 kHz
-        "window": dict(windows_s=[0.2, 0.02]),                                      # [DEC]
-    },
-    "hardware": {
-        # 2 Vpp = 1 V peak on a 1.65 V half-range; current level is a placeholder (shunt not given)
-        "signal": dict(level_v=1.0 / 1.65, level_i=1.0 / 1.65),                     # [HW] / [ASSUMED] for i
-        "rates": dict(fs_list=[10000.0, 6400.0]),                                   # [HW]
-        "timing": dict(skew_mode="corrected", gap_s=30e-6),                         # [HW]
-        "adc": dict(adc_lo=0.0, adc_hi=3.3, adc_bits=12, adc_round=True),           # [HW] unipolar, 1.65 V mid-scale
-        "filter": dict(filter_kind="rc", filter_order=1,
-                       filter_fc_hz=1.0 / (2 * math.pi * _HW_R * _HW_C)),           # [HW] about 23.4 kHz
-        "window": dict(windows_s=[0.2, 0.02]),                                      # [HW]
-    },
-}
+MAINS_HZ = 50.0
+BAND_HZ = 3150.0          # 63rd harmonic of 50 Hz
+BANDS_HZ = (2000.0, 2500.0, 3150.0)  # nested reporting bands
+MIN_GRID_HZ = 640_000     # the reference grid is never coarser than this
 
 
-@dataclass
+# ----------------------------------------------------------------------------- stages
+@dataclass(frozen=True)
+class SignalStage:
+    """How the per-unit waveforms are turned into what the ADC sees.
+
+    mode "normalised": no volts. Each channel is scaled so that its highest peak (level_ref
+        "peak") or its fundamental peak (level_ref "fundamental") equals ``level`` of the
+        half range. Bipolar, no offset.
+    mode "volts": fixed analogue levels (hardware): voltage peak, current through a shunt,
+        both around an offset.
+    """
+    mode: str = "normalised"
+    level: float = 0.8
+    level_ref: str = "peak"
+    # volts mode
+    voltage_peak_v: float = 1.4        # 2.8 Vpp
+    offset_v: float = 1.65
+    shunt_ohm: float = 97.0
+    current_rms_a: float = 3.4e-3      # rms of the fundamental
+    current_from_two_channels: bool = False  # I = (T - X) / Rs from two filtered channels
+
+    @property
+    def shunt_peak_v(self) -> float:
+        return self.current_rms_a * math.sqrt(2.0) * self.shunt_ohm
+
+
+@dataclass(frozen=True)
+class SamplingStage:
+    rates_hz: tuple = (3200, 6400, 10000, 20000)
+
+
+@dataclass(frozen=True)
+class TimingStage:
+    """Voltage is sampled at t_n, current at t_n + gap_s.
+
+    skew_mode: "simultaneous" (no gap), "uncorrected" (gap, no correction),
+               "linear" (voltage linearly interpolated to the current instant),
+               "dft" (voltage shifted exactly by rotating each harmonic).
+    """
+    skew_mode: str = "simultaneous"
+    gap_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class AdcStage:
+    bits: int | None = None       # None = ideal (no amplitude rounding)
+    kind: str = "bipolar"         # "bipolar": -1..+1 ; "unipolar": 0..vref_v
+    vref_v: float = 3.3
+    noise_lsb: float = 0.0        # rms noise added before rounding, in LSB
+    seed: int = 1
+
+
+@dataclass(frozen=True)
+class FilterStage:
+    kind: str = "rc"              # "rc", "butterworth", "bessel"
+    order: int = 1                # rc is always first order
+    fc_hz: float = 3150.0
+    r_ohm: float | None = None    # if both are given, fc_hz = 1 / (2 pi R C)
+    c_f: float | None = None
+    mismatch: float = 0.0         # current-channel cutoff = fc * (1 + mismatch)
+
+    @property
+    def cutoff_hz(self) -> float:
+        if self.r_ohm and self.c_f:
+            return 1.0 / (2.0 * math.pi * self.r_ohm * self.c_f)
+        return self.fc_hz
+
+
+@dataclass(frozen=True)
+class WindowStage:
+    windows: tuple = ("0.2s", "20ms")
+
+
+WINDOW_CYCLES = {"20ms": 1, "0.2s": 10}
+
+
+@dataclass(frozen=True)
 class Config:
-    # --- common ------------------------------------------------------------
-    f0: float = 50.0                  # [ASSUMED] mains, hardware did not state it
-    f_band: float = 3150.0            # [DEC]
-    h_max: int = 63                   # [DEC]
-    fs_ref: float = 640_000.0         # [DEC] reference grid
-    record_s: float = 0.2             # simulated record = longest window
-    include_dc: bool = True           # A3 and reference include V0*I0
-    near_zero_rel_S: float = 1e-3     # |true| < this * S -> relative error is NaN
-    limit_pct: float = 0.5            # yardstick from the reference paper (EN 50470-3 not read)
-    # --- waveforms ---------------------------------------------------------
-    w1_phase_deg: List[float] = field(default_factory=lambda: list(range(0, 360, 15)))   # [DEC]
-    w2_v5: float = 0.10               # [DEC]
-    w2_i5: float = 0.40               # [DEC]
-    w2_phase_deg: List[float] = field(default_factory=lambda: list(range(0, 360, 15)))
-    w3_alpha_deg: List[float] = field(default_factory=lambda: [0, 30, 45, 60, 90, 120])  # [DEC]
-    w3_line_R_ohm: float = 0.1        # [DEC] verify against the paper
-    w3_v_nom_rms: float = 230.0       # [ASSUMED]
-    w3_i_nom_rms: float = 10.0        # [ASSUMED] -> about 0.4 % voltage distortion
-    # --- stage: signal -----------------------------------------------------
-    level_v: float = 0.8
-    level_i: float = 0.8
-    # --- stage: rates / window ---------------------------------------------
-    fs_list: List[float] = field(default_factory=list)
-    windows_s: List[float] = field(default_factory=list)
-    # --- stage: timing -----------------------------------------------------
-    skew_mode: str = "simultaneous"   # simultaneous | corrected | uncorrected
-    gap_s: float = 30e-6              # current is sampled this long AFTER the voltage
-    # --- stage: ADC (generic: range, bits; bits=None -> ideal) ---------------
-    adc_lo: float = -1.0
-    adc_hi: float = 1.0
-    adc_bits: Optional[int] = None
-    adc_round: bool = True            # round to nearest (floor adds a -0.5 LSB bias)
-    adc_noise_lsb_rms: float = 0.0    # [DEC] noise off in v1 (not used yet)
-    # --- stage: filter (same filter on both channels) ------------------------
-    filter_kind: str = "rc"           # rc | none  (butterworth, bessel: step 5)
-    filter_order: int = 1
-    filter_fc_hz: float = 3150.0
-    # --- bookkeeping ---------------------------------------------------------
-    profiles: dict = field(default_factory=dict)   # stage -> profile name actually used
-    remove_offset: str = "nominal"    # "nominal" (mid-range) or "mean"
-
-    # --- derived -----------------------------------------------------------
-    @property
-    def adc_mid(self) -> float:
-        return 0.5 * (self.adc_lo + self.adc_hi)
-
-    @property
-    def adc_half(self) -> float:
-        return 0.5 * (self.adc_hi - self.adc_lo)
-
-    @property
-    def v_scale(self) -> float:       # volts (ADC units) per per-unit voltage
-        return self.level_v * self.adc_half
-
-    @property
-    def i_scale(self) -> float:
-        return self.level_i * self.adc_half
-
-    @property
-    def w3_k(self) -> float:
-        """Voltage drop per unit current, in per unit of the voltage peak."""
-        return self.w3_line_R_ohm * self.w3_i_nom_rms / self.w3_v_nom_rms
-
-    def decim(self, fs: float) -> int:
-        d = self.fs_ref / fs
-        if abs(d - round(d)) > 1e-9:
-            raise ValueError(f"fs_ref/fs not an integer for fs={fs}")
-        return int(round(d))
-
-    def hmax_for(self, fs: float) -> int:
-        """Highest harmonic strictly below Nyquist, capped at h_max."""
-        return min(self.h_max, math.ceil(fs / 2 / self.f0) - 1)
-
-    @property
-    def n_ref(self) -> int:
-        return int(round(self.record_s * self.fs_ref))
-
-    def describe(self) -> dict:
-        return dict(profiles=self.profiles, fs=self.fs_list, windows=self.windows_s,
-                    skew=f"{self.skew_mode}, gap {self.gap_s*1e6:.0f} us",
-                    adc=f"{self.adc_bits or 'ideal'} bit, {self.adc_lo}..{self.adc_hi}",
-                    filter=f"{self.filter_kind} order {self.filter_order}, fc {self.filter_fc_hz/1e3:.2f} kHz",
-                    level=f"v {self.level_v:.3f}, i {self.level_i:.3f} of half-range")
+    signal: SignalStage = field(default_factory=SignalStage)
+    sampling: SamplingStage = field(default_factory=SamplingStage)
+    timing: TimingStage = field(default_factory=TimingStage)
+    adc: AdcStage = field(default_factory=AdcStage)
+    filter: FilterStage = field(default_factory=FilterStage)
+    window: WindowStage = field(default_factory=WindowStage)
+    sources: dict = field(default_factory=dict)   # which profile each stage came from
+    mains_hz: float = MAINS_HZ
+    band_hz: float = BAND_HZ
 
 
-def make_config(profile: str = "baseline", **stage_profiles) -> Config:
-    """profile = default for every stage; keyword args pick another profile per stage."""
-    for s in stage_profiles:
-        if s not in STAGES:
-            raise ValueError(f"unknown stage {s}; stages are {STAGES}")
-    used, fields = {}, {}
-    for s in STAGES:
-        name = stage_profiles.get(s, profile)
-        used[s] = name
-        fields.update({k: (list(v) if isinstance(v, list) else v) for k, v in PROFILES[name][s].items()})
-    return Config(profiles=used, **fields)
+# ----------------------------------------------------------------------------- profiles
+def _baseline(stage: str):
+    return {
+        "signal": SignalStage(),
+        "sampling": SamplingStage(),
+        "timing": TimingStage(),
+        "adc": AdcStage(),
+        "filter": FilterStage(kind="rc", order=1, fc_hz=3150.0),
+        "window": WindowStage(),
+    }[stage]
+
+
+def _hardware(stage: str):
+    return {
+        # 2.8 Vpp around 1.65 V; current through a 97 ohm shunt, 3.4 mA rms
+        "signal": SignalStage(mode="volts"),
+        # 384 kS/s (240 MHz / 625). Replaces the earlier 10 and 6.4 kS/s.
+        "sampling": SamplingStage(rates_hz=(384000,)),
+        # two ADCs triggered together; the 17 ns offset is a separate sensitivity case
+        "timing": TimingStage(skew_mode="simultaneous", gap_s=0.0),
+        "adc": AdcStage(bits=12, kind="unipolar", vref_v=3.3),
+        # PCB: 1 kohm and 6.8 nF (cutoff about 23.4 kHz)
+        "filter": FilterStage(kind="rc", order=1, r_ohm=1000.0, c_f=6.8e-9),
+        "window": WindowStage(windows=("20ms",)),
+    }[stage]
+
+
+HARDWARE_BREADBOARD_FILTER = FilterStage(kind="rc", order=1, r_ohm=1000.0, c_f=100e-9)
+HARDWARE_OFFSET_S = 17e-9      # offset between the two ADCs (negligible)
+LEGACY_GAP_S = 30e-6           # earlier answer; now only a sensitivity study
+
+
+def make_config(base: str = "baseline", **stage_profiles: str) -> Config:
+    """Build a Config. ``base`` gives every stage; keywords override single stages.
+
+    >>> make_config("baseline", filter="hardware").sources["filter"]
+    'hardware'
+    """
+    if base not in PROFILES:
+        raise ValueError(f"unknown profile '{base}'; choose one of {PROFILES}")
+    sources = {s: base for s in STAGES}
+    for stage, prof in stage_profiles.items():
+        if stage not in STAGES:
+            raise ValueError(f"unknown stage '{stage}'; choose one of {STAGES}")
+        if prof not in PROFILES:
+            raise ValueError(f"unknown profile '{prof}' for stage '{stage}'")
+        sources[stage] = prof
+    parts = {s: (_baseline(s) if sources[s] == "baseline" else _hardware(s)) for s in STAGES}
+    return Config(sources=sources, **parts)
+
+
+def with_stage(cfg: Config, stage: str, **changes) -> Config:
+    """Return a copy of cfg where one stage has some fields changed (fine tuning)."""
+    if stage not in STAGES:
+        raise ValueError(f"unknown stage '{stage}'")
+    return replace(cfg, **{stage: replace(getattr(cfg, stage), **changes)})
+
+
+# ----------------------------------------------------------------------------- grid
+def reference_grid_hz(rates_hz) -> int:
+    """Smallest grid (Hz) that every rate divides, and that is at least 640 kS/s.
+
+    For 3.2, 6.4, 10, 20 kS/s this is 640 kS/s; with 384 kS/s added it is 1,920 kS/s.
+    """
+    g = MIN_GRID_HZ
+    for r in rates_hz:
+        r = int(round(r))
+        g = g * r // math.gcd(g, r)
+    return g
+
+
+def samples_per_cycle(rate_hz: float, mains_hz: float = MAINS_HZ) -> float:
+    return rate_hz / mains_hz
+
+
+def highest_harmonic_below_nyquist(rate_hz: float, mains_hz: float = MAINS_HZ) -> int:
+    """Largest h with h * mains < rate / 2 (harmonic exactly at Nyquist is excluded)."""
+    return int(math.ceil(rate_hz / 2.0 / mains_hz)) - 1

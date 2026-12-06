@@ -1,208 +1,322 @@
-"""Ready-made calls for a UI (Streamlit): take a plain request dict, return JSON-safe results.
+"""What the user interface calls: a request dict goes in, JSON-safe results come out.
 
-Request = {"profile": "baseline", "stages": {"filter": "hardware"}, "overrides": {"adc_bits": 14}, ...extras}
-  profile   default profile for every stage
-  stages    per-stage profile (signal, rates, timing, adc, filter, window)
-  overrides single parameters, applied last (see OVERRIDES for the allowed keys and ranges)
-Bad input raises InvalidConfig (a ValueError) with a readable message.
-Not-a-number values come back as None (null).
+The UI has no simulation logic. Wrong input raises ``RequestError`` with a readable message.
+
+Request keys (all optional except where noted):
+  wave          "W1" | "W2" | "W3"
+  stages        {stage: "baseline" | "hardware"}  for signal, sampling, timing, adc, filter, window
+  tune          fine-tuning of single settings, see TUNE_KEYS
+  param         the sweep value shown in single-waveform views (degrees)
+  rate_kSps     the sampling rate used in single-rate views
+  window        "20ms" | "0.2s"
 """
+from __future__ import annotations
+
 import math
-from dataclasses import replace
-from typing import Optional
 
 import numpy as np
-import pandas as pd
 
-from . import signals
-from .chain import filter_and_shift, sample_chain, to_adc_units
-from .config import Config, PROFILES, SKEW_MODES, STAGES, make_config
-from .experiments import run_case, skew_modes_table, sweep_table, w1_stage_ablation
+from . import experiments as ex
+from .chain import run_chain, transfer
+from .config import (HARDWARE_BREADBOARD_FILTER, PROFILES, STAGES, WINDOW_CYCLES, Config,
+                     make_config, reference_grid_hz, with_stage)
 from .reference import reference
+from .signals import WAVES, make_signal
 
-
-class InvalidConfig(ValueError):
-    pass
-
-
-# key -> (type, low, high) ; low/high None = unbounded ; exclusive_low for "greater than"
-OVERRIDES = {
-    "f0": (float, 0, None, True), "level_v": (float, 0, 1.2, True), "level_i": (float, 0, 1.2, True),
-    "gap_s": (float, 0, 1e-3, False), "adc_bits": (int, 2, 24, False), "adc_lo": (float, None, None, False),
-    "adc_hi": (float, None, None, False), "filter_fc_hz": (float, 0, None, True),
-    "w3_line_R_ohm": (float, 0, None, False), "w3_v_nom_rms": (float, 0, None, True),
-    "w3_i_nom_rms": (float, 0, None, False),
+CHOICES = {
+    "wave": list(WAVES),
+    "profile": list(PROFILES),
+    "stages": list(STAGES),
+    "skew_mode": ["simultaneous", "uncorrected", "linear", "dft"],
+    "filter_kind": ["rc", "butterworth", "bessel"],
+    "window": list(WINDOW_CYCLES),
+    "bits": ["ideal", 8, 10, 12, 14, 16],
+    "level_ref": ["peak", "fundamental"],
 }
-CHOICES = {"skew_mode": SKEW_MODES, "filter_kind": ("rc", "none")}
-BOOLS = {"include_dc", "ideal_adc"}
-LISTS = {"fs_list", "windows_s"}
-PROFILE_NAMES = tuple(PROFILES)
+TUNE_KEYS = ("skew_mode", "gap_us", "bits", "noise_lsb", "filter_kind", "filter_order",
+             "cutoff_hz", "mismatch_pct", "level", "level_ref", "voltage_vpp", "shunt_ohm",
+             "current_mA", "current_two_channels", "rates_kSps", "windows")
 
 
-def clean(x):
-    if isinstance(x, dict):
-        return {k: clean(v) for k, v in x.items()}
-    if isinstance(x, (list, tuple)):
-        return [clean(v) for v in x]
-    if isinstance(x, np.ndarray):
-        return clean(x.tolist())
+class RequestError(ValueError):
+    """Raised for input the user can correct; the message says how."""
+
+
+# ----------------------------------------------------------------------------- helpers
+def _clean(x):
     if isinstance(x, (np.floating, float)):
-        return None if not math.isfinite(float(x)) else float(x)
+        x = float(x)
+        return None if (math.isnan(x) or math.isinf(x)) else x
     if isinstance(x, np.integer):
         return int(x)
+    if isinstance(x, np.bool_):
+        return bool(x)
     return x
 
 
-def _records(df: pd.DataFrame) -> list:
-    return clean(df.to_dict(orient="records"))
+def records(df) -> dict:
+    cols = list(df.columns)
+    rows = [[_clean(v) for v in row] for row in df.itertuples(index=False, name=None)]
+    return {"columns": cols, "rows": rows}
 
 
-# ---------------------------------------------------------------- configuration
+MAX_GRID_HZ = 4_000_000
+
+
+def _check_grid(rates):
+    g = reference_grid_hz(rates)
+    if g > MAX_GRID_HZ:
+        raise RequestError(
+            f"these sampling rates need a {g / 1e6:.1f} MS/s reference grid (the limit is "
+            f"{MAX_GRID_HZ / 1e6:.0f} MS/s). Use rates that divide a common grid, "
+            "e.g. 3.2, 6.4, 10, 20 and 384 kS/s")
+
+
+def _num(req, key, lo, hi, what):
+    try:
+        v = float(req[key])
+    except (TypeError, ValueError):
+        raise RequestError(f"{what} must be a number") from None
+    if not lo <= v <= hi:
+        raise RequestError(f"{what} must be between {lo:g} and {hi:g}")
+    return v
+
+
+# ----------------------------------------------------------------------------- config
 def build_config(req: dict) -> Config:
-    profile = req.get("profile", "baseline")
     stages = dict(req.get("stages") or {})
-    for name in [profile, *stages.values()]:
-        if name not in PROFILE_NAMES:
-            raise InvalidConfig(f"unknown profile '{name}'; choose from {PROFILE_NAMES}")
-    for s in stages:
-        if s not in STAGES:
-            raise InvalidConfig(f"unknown stage '{s}'; stages are {STAGES}")
-    cfg = make_config(profile, **stages)
-    o = {k: v for k, v in (req.get("overrides") or {}).items() if v is not None}
-    fields = {}
-    ideal = o.pop("ideal_adc", None)
-    for k, v in o.items():
-        if k in OVERRIDES:
-            typ, lo, hi, excl = OVERRIDES[k]
-            try:
-                v = typ(v)
-            except (TypeError, ValueError):
-                raise InvalidConfig(f"{k}: '{v}' is not a number")
-            if (lo is not None and (v <= lo if excl else v < lo)) or (hi is not None and v > hi):
-                raise InvalidConfig(f"{k}: {v} is outside the allowed range ({'>' if excl else '>='} {lo}"
-                                    + (f", <= {hi}" if hi is not None else "") + ")")
-        elif k in CHOICES:
-            if v not in CHOICES[k]:
-                raise InvalidConfig(f"{k}: choose from {CHOICES[k]}")
-        elif k in BOOLS:
-            v = bool(v)
-        elif k in LISTS:
-            v = [float(a) for a in v]
+    base = stages.pop("all", "baseline")
+    for st, prof in stages.items():
+        if st not in STAGES:
+            raise RequestError(f"unknown stage '{st}'")
+        if prof not in PROFILES:
+            raise RequestError(f"stage '{st}': profile must be baseline or hardware")
+    cfg = make_config(base, **stages)
+    t = req.get("tune") or {}
+    unknown = set(t) - set(TUNE_KEYS)
+    if unknown:
+        raise RequestError(f"unknown setting(s): {', '.join(sorted(unknown))}")
+    if "skew_mode" in t:
+        if t["skew_mode"] not in CHOICES["skew_mode"]:
+            raise RequestError("skew_mode must be simultaneous, uncorrected, linear or dft")
+        cfg = with_stage(cfg, "timing", skew_mode=t["skew_mode"])
+    if "gap_us" in t:
+        cfg = with_stage(cfg, "timing", gap_s=_num(t, "gap_us", 0, 1000, "gap (us)") * 1e-6)
+    if "bits" in t:
+        b = t["bits"]
+        if b in (None, "ideal"):
+            cfg = with_stage(cfg, "adc", bits=None)
         else:
-            raise InvalidConfig(f"unknown override '{k}'")
-        fields[k] = v
-    if ideal:
-        fields["adc_bits"] = None
-    cfg = replace(cfg, **fields)
-    validate(cfg)
+            cfg = with_stage(cfg, "adc", bits=int(_num(t, "bits", 4, 24, "ADC bits")))
+    if "noise_lsb" in t:
+        cfg = with_stage(cfg, "adc", noise_lsb=_num(t, "noise_lsb", 0, 50, "noise (LSB)"))
+    if "filter_kind" in t:
+        if t["filter_kind"] not in CHOICES["filter_kind"]:
+            raise RequestError("filter must be rc, butterworth or bessel")
+        cfg = with_stage(cfg, "filter", kind=t["filter_kind"])
+    if "filter_order" in t:
+        cfg = with_stage(cfg, "filter", order=int(_num(t, "filter_order", 1, 8, "filter order")))
+    if "cutoff_hz" in t:
+        cfg = with_stage(cfg, "filter", fc_hz=_num(t, "cutoff_hz", 100, 1e6, "cutoff (Hz)"),
+                         r_ohm=None, c_f=None)
+    if "mismatch_pct" in t:
+        cfg = with_stage(cfg, "filter",
+                         mismatch=_num(t, "mismatch_pct", -50, 50, "mismatch (%)") / 100.0)
+    if "level" in t:
+        cfg = with_stage(cfg, "signal", level=_num(t, "level", 0.01, 1.0, "signal level"))
+    if "level_ref" in t:
+        cfg = with_stage(cfg, "signal", level_ref=t["level_ref"])
+    if "voltage_vpp" in t:
+        cfg = with_stage(cfg, "signal",
+                         voltage_peak_v=_num(t, "voltage_vpp", 0.01, 3.3, "voltage (Vpp)") / 2)
+    if "shunt_ohm" in t:
+        cfg = with_stage(cfg, "signal", shunt_ohm=_num(t, "shunt_ohm", 0.1, 1e5, "shunt (ohm)"))
+    if "current_mA" in t:
+        cfg = with_stage(cfg, "signal",
+                         current_rms_a=_num(t, "current_mA", 0.001, 1000, "current (mA)") * 1e-3)
+    if "current_two_channels" in t:
+        cfg = with_stage(cfg, "signal", current_from_two_channels=bool(t["current_two_channels"]))
+    if "rates_kSps" in t:
+        rates = tuple(int(round(float(r) * 1000)) for r in t["rates_kSps"])
+        if not rates:
+            raise RequestError("choose at least one sampling rate")
+        _check_grid(rates)
+        cfg = with_stage(cfg, "sampling", rates_hz=rates)
+    if "windows" in t:
+        w = tuple(t["windows"])
+        if not w or any(x not in WINDOW_CYCLES for x in w):
+            raise RequestError("windows must be 20ms and/or 0.2s")
+        cfg = with_stage(cfg, "window", windows=w)
     return cfg
 
 
-def validate(cfg: Config) -> None:
-    for fs in cfg.fs_list:
-        if fs <= 0 or abs(cfg.fs_ref / fs - round(cfg.fs_ref / fs)) > 1e-9:
-            raise InvalidConfig(f"sampling rate {fs:g} Hz must divide the {cfg.fs_ref:.0f} Hz reference grid")
-        if fs / 2 <= cfg.f0:
-            raise InvalidConfig(f"sampling rate {fs:g} Hz is below 2 x mains frequency")
-    for w in cfg.windows_s:
-        cycles = w * cfg.f0
-        if w <= 0 or abs(cycles - round(cycles)) > 1e-6 or w > cfg.record_s + 1e-12:
-            raise InvalidConfig(f"window {w} s must hold a whole number of mains cycles and be <= {cfg.record_s} s")
-        for fs in cfg.fs_list:
-            if abs(w * fs - round(w * fs)) > 1e-6:
-                raise InvalidConfig(f"window {w} s is not a whole number of samples at {fs:g} Hz")
-    if cfg.adc_hi <= cfg.adc_lo:
-        raise InvalidConfig("adc_hi must be above adc_lo")
-    if cfg.skew_mode == "corrected" and cfg.gap_s * max(cfg.fs_list or [1]) >= 1:
-        raise InvalidConfig("gap must be shorter than one sampling period for interpolation")
+def _rate(req, cfg) -> float:
+    r = req.get("rate_kSps")
+    if r is None:
+        return float(cfg.sampling.rates_hz[0])
+    r = float(r) * 1000.0
+    if r <= 0:
+        raise RequestError("sampling rate must be positive")
+    return r
 
 
-def resolved(req: dict) -> dict:
-    cfg = build_config(req)
-    d = cfg.describe()
-    d.update(skew_mode=cfg.skew_mode, gap_us=cfg.gap_s * 1e6, adc_bits=cfg.adc_bits, adc_range=[cfg.adc_lo, cfg.adc_hi],
-             filter_kind=cfg.filter_kind, filter_fc_hz=cfg.filter_fc_hz, level_v=cfg.level_v, level_i=cfg.level_i,
-             v_scale=cfg.v_scale, i_scale=cfg.i_scale, f0=cfg.f0, include_dc=cfg.include_dc, w3_k=cfg.w3_k)
-    return clean(d)
+def _wave(req) -> str:
+    w = req.get("wave", "W1")
+    if w not in WAVES:
+        raise RequestError(f"unknown waveform '{w}'; choose one of {list(WAVES)}")
+    return w
 
 
-def options() -> dict:
-    cfg = make_config()
-    return clean(dict(waves=list(signals.WAVES), param_names=signals.PARAM_NAMES,
-                      params={w: signals.params(cfg, w) for w in signals.WAVES},
-                      algorithms=["A1", "A2", "A3"], skew_modes=list(SKEW_MODES), filter_kinds=["rc", "none"],
-                      fs_choices=[3200, 6400, 10000, 20000], windows_s=[0.2, 0.02], adc_bits=[8, 10, 12, 14, 16]))
+def _safe(fn, *a, **k):
+    try:
+        return fn(*a, **k)
+    except RequestError:
+        raise
+    except ValueError as e:
+        raise RequestError(str(e)) from None
 
 
-# ---------------------------------------------------------------- results
-def reference_values(req: dict) -> dict:
-    cfg = build_config(req); wave, param = req["wave"], float(req["param"])
-    v, i = signals.make(cfg, wave, param)
-    r = reference(cfg, v, i)
-    return clean(dict(wave=wave, param=param, P=r["P"], Q1=r["Q1"], P1=r["P1"], PH=r["PH"], P0=r["P0"], S=r["S"],
-                      harmonics=list(range(len(r["Ph"]))), Ph=r["Ph"], Qh=r["Qh"]))
+# ----------------------------------------------------------------------------- views
+def stage_text(cfg: Config, stage: str) -> str:
+    """One plain-language line with the actual values of a stage."""
+    s, f, a, t, sm, w = cfg.signal, cfg.filter, cfg.adc, cfg.timing, cfg.sampling, cfg.window
+    if stage == "signal":
+        if s.mode == "normalised":
+            return (f"normalised, no volts; each channel scaled to {s.level:g} of the ADC half range "
+                    f"({'highest peak' if s.level_ref == 'peak' else 'fundamental peak'})")
+        return (f"{s.voltage_peak_v * 2:g} Vpp around {s.offset_v:g} V; {s.current_rms_a * 1e3:g} mA rms "
+                f"through a {s.shunt_ohm:g} \u03a9 shunt ({s.shunt_peak_v * 1e3:.0f} mV peak)"
+                + ("; current = T - X" if s.current_from_two_channels else ""))
+    if stage == "sampling":
+        return ", ".join(f"{r / 1000:g}" for r in sm.rates_hz) + " kS/s"
+    if stage == "timing":
+        if t.skew_mode == "simultaneous":
+            return ("voltage and current sampled at the same time"
+                    + (" (two ADCs, about 17 ns apart)" if cfg.sources.get("timing") == "hardware" else ""))
+        return f"{t.skew_mode}, current sampled {t.gap_s * 1e6:g} us after the voltage"
+    if stage == "adc":
+        if a.bits is None:
+            return "ideal (no amplitude rounding), bipolar"
+        rng = "0 to " + f"{a.vref_v:g} V" if a.kind == "unipolar" else "bipolar"
+        return f"{a.bits}-bit, {rng}" + (f", noise {a.noise_lsb:g} LSB" if a.noise_lsb else "")
+    if stage == "filter":
+        what = (f"RC, {f.r_ohm / 1000:g} k\u03a9 + {f.c_f * 1e9:g} nF" if f.r_ohm and f.c_f
+                else ("RC, 1st order" if f.kind == "rc" else f"{f.kind}, order {f.order}"))
+        return f"{what}, cutoff {f.cutoff_hz / 1000:.3g} kHz" + (
+            f", mismatch {f.mismatch * 100:g} %" if f.mismatch else "")
+    if stage == "window":
+        return ", ".join(w.windows)
+    raise ValueError(stage)
 
 
-def waveform(req: dict) -> dict:
-    cfg = build_config(req)
-    v, i = signals.make(cfg, req["wave"], float(req["param"]))
-    n = min(int(req.get("cycles", 2) * cfg.fs_ref / cfg.f0), len(v))
-    step = max(1, n // int(req.get("max_points", 1600)))
-    t = signals.time_grid(cfg)[:n:step] * 1e3
-    return clean(dict(t_ms=t, v=v[:n:step], i=i[:n:step]))
+def stage_labels(req: dict | None = None) -> dict:
+    """{stage: {profile: text}}: what 'baseline' and 'hardware' mean for each stage."""
+    cfgs = {p: make_config(p) for p in PROFILES}
+    return {st: {p: stage_text(cfgs[p], st) for p in PROFILES} for st in STAGES}
 
 
-def chain_samples(req: dict) -> dict:
-    """First sampling instants: filtered signal, sample times, what the ADC/algorithm sees."""
-    cfg = build_config(req); fs = float(req.get("fs", 10000)); n_samples = int(req.get("n_samples", 12))
-    v, i = signals.make(cfg, req["wave"], float(req["param"]))
-    vs, is_ = sample_chain(cfg, v, i, fs)
-    n_samples = min(n_samples, len(vs))
-    t_s = np.arange(n_samples) / fs * 1e3
-    gap = 0.0 if cfg.skew_mode == "simultaneous" else cfg.gap_s * 1e3
-    d = cfg.decim(fs)
-    n_ref = int(n_samples / fs * cfg.fs_ref) + d
-    vx, _ = to_adc_units(cfg, v, i)
-    vf = (filter_and_shift(cfg, vx, 0.0)[:n_ref] - cfg.adc_mid) / cfg.v_scale
-    return clean(dict(
-        fs=fs, skew_mode=cfg.skew_mode, interpolation_weight=cfg.gap_s * fs if cfg.skew_mode == "corrected" else 0.0,
-        t_ref_ms=signals.time_grid(cfg)[:n_ref] * 1e3, v_ref=v[:n_ref], i_ref=i[:n_ref], v_filtered=vf,
-        t_sample_ms=t_s, t_current_ms=t_s + gap, v_sampled=vs[:n_samples], i_sampled=is_[:n_samples]))
+def describe_config(req: dict) -> dict:
+    """The resolved values behind the settings."""
+    cfg = _safe(build_config, req)
+    rates = list(cfg.sampling.rates_hz)
+    names = {"signal": "Signal", "sampling": "Sampling rates", "timing": "Timing", "adc": "ADC",
+             "filter": "Filter", "window": "Window"}
+    rows = [[names[st], stage_text(cfg, st)] for st in STAGES]
+    rows[1][1] += f"; reference grid {reference_grid_hz(rates) / 1000:g} kS/s"
+    return {"sources": cfg.sources, "rows": rows, "grid_kSps": reference_grid_hz(rates) / 1000.0}
 
 
-def case(req: dict) -> dict:
-    cfg = build_config(req)
-    rows = run_case(cfg, req["wave"], float(req["param"]), float(req.get("fs", 10000)), float(req.get("window_s", 0.2)))
-    return clean(dict(wave=req["wave"], param=float(req["param"]), results=rows))
+def waveform_view(req: dict) -> dict:
+    cfg = _safe(build_config, req)
+    wave = _wave(req)
+    rate = _rate(req, cfg)
+    window = req.get("window", cfg.window.windows[-1])
+    param = float(req.get("param", WAVES[wave][1][0]))
+    _check_grid(tuple(cfg.sampling.rates_hz) + (int(round(rate)),))
+    grid = reference_grid_hz(tuple(cfg.sampling.rates_hz) + (int(round(rate)),))
+    sig = _safe(make_signal, wave, param, grid)
+    ref = reference(sig, cfg.band_hz)
+    s = _safe(run_chain, cfg, sig, rate, window)
+    n = int(round(rate / cfg.mains_hz))
+    t_ms = (np.arange(n) / rate * 1000.0)
+    return {
+        "grid_t_ms": (sig.t * 1000.0).tolist()[::max(1, sig.n // 4000)],
+        "grid_v": sig.v.tolist()[::max(1, sig.n // 4000)],
+        "grid_i": sig.i.tolist()[::max(1, sig.n // 4000)],
+        "t_ms": t_ms.tolist(), "v": s.v[:n].tolist(), "i": s.i[:n].tolist(),
+        "samples_per_cycle": n,
+        "reference": {k: _clean(getattr(ref, k)) for k in ("P", "P1", "Q1", "P_H", "S")},
+        "info": {k: _clean(v) for k, v in s.info.items()},
+        "wave": wave, "param": param, "rate_kSps": rate / 1000.0, "window": window,
+    }
 
 
-def _summary(df: pd.DataFrame) -> pd.DataFrame:
-    s = df.dropna(subset=["reading"]).copy()
-    s["abs_err_pct"] = s["err_pct"].abs(); s["abs_err_S_pct"] = s["err_S_pct"].abs()
-    g = s.groupby(["quantity", "algorithm", "window_s", "fs"])[["abs_err_pct", "abs_err_S_pct"]].max().reset_index()
-    return g.rename(columns={"abs_err_pct": "max_abs_err_pct", "abs_err_S_pct": "max_abs_err_S_pct"})
+def error_table(req: dict) -> dict:
+    cfg = _safe(build_config, req)
+    wave = _wave(req)
+    df = _safe(ex.sweep, cfg, wave)
+    return {"long": records(df), "summary": records(ex.summary(df)),
+            "limit_pct": 0.5, "wave": wave}
 
 
-def sweep(req: dict) -> dict:
-    cfg = build_config(req); wave = req.get("wave", "W1")
-    fs_list, windows = req.get("fs_list"), req.get("windows_s")
-    df = sweep_table(cfg, wave, fs_list, windows, req.get("algorithms"))
-    return dict(wave=wave, param_name=signals.PARAM_NAMES[wave], rows=_records(df), summary=_records(_summary(df)))
+def _win(req) -> str:
+    w = req.get("window", "20ms")
+    if w not in WINDOW_CYCLES:
+        raise RequestError("window must be 20ms or 0.2s")
+    return w
 
 
 def ablation(req: dict) -> dict:
-    cfg = build_config(req)
-    t = w1_stage_ablation(cfg, req.get("algorithm", "A3"), float(req.get("window_s", 0.2)))
-    return clean(dict(stages=list(t.index), fs=[float(c) for c in t.columns], values=t.values.tolist()))
+    wave = _wave(req)
+    rate = _rate(req, build_config(req)) if req.get("rate_kSps") else 10000.0
+    return records(_safe(ex.stage_ablation, wave, rate, window=_win(req)))
 
 
-def skew_modes(req: dict) -> dict:
-    cfg = build_config(req); fs = float(req.get("fs", 10000))
-    return dict(fs=fs, rows=_records(skew_modes_table(cfg, fs, req.get("algorithm", "A3"), float(req.get("window_s", 0.2)))))
+def profile_comparison(req: dict) -> dict:
+    return records(_safe(ex.profile_comparison, _wave(req)))
 
 
-def compare(req: dict) -> dict:
-    """req = {"wave": "W1", "configs": {"name": <config request>, ...}}"""
-    wave = req.get("wave", "W1")
-    out = {name: _records(_summary(sweep_table(build_config(c), wave))) for name, c in req["configs"].items()}
-    return dict(wave=wave, summaries=out)
+def skew_view(req: dict) -> dict:
+    cfg = _safe(build_config, req)
+    return records(_safe(ex.skew_comparison, cfg, _wave(req), _rate(req, cfg), window=_win(req)))
+
+
+def filter_view(req: dict) -> dict:
+    cfg = _safe(build_config, req)
+    fc = cfg.filter.cutoff_hz
+    return records(_safe(ex.filter_comparison, cfg, _rate(req, cfg), fc, window=_win(req)))
+
+
+def cutoff_view(req: dict) -> dict:
+    cfg = _safe(build_config, req)
+    return records(_safe(ex.cutoff_sweep, cfg, _wave(req), _rate(req, cfg), window=_win(req)))
+
+
+def adc_view(req: dict) -> dict:
+    cfg = _safe(build_config, req)
+    return records(_safe(ex.adc_sweep, cfg, _wave(req), _rate(req, cfg), window=_win(req)))
+
+
+def current_view(req: dict) -> dict:
+    cfg = _safe(build_config, {**req, "stages": {**(req.get("stages") or {}), "signal": "hardware",
+                                                 "adc": "hardware"}})
+    return records(_safe(ex.current_sweep, cfg, _wave(req), _rate(req, cfg), window=_win(req)))
+
+
+def harmonic_view(req: dict) -> dict:
+    cfg = _safe(build_config, req)
+    wave = _wave(req)
+    param = float(req.get("param", WAVES[wave][1][0]))
+    return records(_safe(ex.harmonic_table, cfg, wave, param, _rate(req, cfg),
+                         req.get("window", "20ms")))
+
+
+def filter_response(req: dict) -> dict:
+    """Gain (dB) and phase (deg) of the chosen filter over frequency."""
+    cfg = _safe(build_config, req)
+    f = np.geomspace(10, 100e3, 400)
+    fl = cfg.filter
+    h = transfer(f, fl.kind, fl.order, fl.cutoff_hz)
+    return {"f_Hz": f.tolist(), "gain_dB": (20 * np.log10(np.abs(h))).tolist(),
+            "phase_deg": np.degrees(np.unwrap(np.angle(h))).tolist(),
+            "cutoff_Hz": fl.cutoff_hz}
