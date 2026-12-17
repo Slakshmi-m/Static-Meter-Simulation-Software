@@ -11,10 +11,10 @@ import numpy as np
 def phasors(x: np.ndarray, cycles: int, max_h: int):
     """DC value and peak phasors X_1 ... X_max_h (x = Re(X e^{j h w t}))."""
     n = x.size
-    spec = np.fft.rfft(x)
-    top = min(max_h, (n // 2) // cycles)
-    bins = cycles * np.arange(1, top + 1)
-    return spec[0].real / n, 2.0 * spec[bins] / n
+    spec = np.fft.rfft(x) #returns non-negative frequency terms, with the Nyquist bin (if present) as the last element
+    top = min(max_h, (n // 2) // cycles)  # how many harmonics fit in the window
+    bins = cycles * np.arange(1, top + 1) # indices of harmonic bins
+    return spec[0].real / n, 2.0 * spec[bins] / n #normalize to peak phasors, not RMS , *2 to recover the full amplitude of the positive frequency component
 
 
 def harmonic_power(v: np.ndarray, i: np.ndarray, cycles: int, max_h: int):

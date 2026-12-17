@@ -29,3 +29,6 @@ build/
 .idea/
 .DS_Store
 Thumbs.db
+
+# PANDA recordings: not for redistribution (see data/panda/README.md)
+data/panda/*.txt

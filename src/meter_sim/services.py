@@ -3,7 +3,7 @@
 The UI has no simulation logic. Wrong input raises ``RequestError`` with a readable message.
 
 Request keys (all optional except where noted):
-  wave          "W1" | "W2" | "W3"
+  wave          "W1" | "W2" | "W3" | "W4" | "W5"
   stages        {stage: "baseline" | "hardware"}  for signal, sampling, timing, adc, filter, window
   tune          fine-tuning of single settings, see TUNE_KEYS
   param         the sweep value shown in single-waveform views (degrees)

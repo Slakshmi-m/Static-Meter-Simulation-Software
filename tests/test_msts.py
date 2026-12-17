@@ -10,7 +10,7 @@ from meter_sim.chain import _correct_linear, quantise, run_chain, transfer
 from meter_sim.config import (HARDWARE_BREADBOARD_FILTER, LEGACY_GAP_S, make_config,
                               highest_harmonic_below_nyquist, reference_grid_hz, with_stage)
 from meter_sim.reference import reference
-from meter_sim.signals import Signal, w1, w2, w3
+from meter_sim.signals import Signal, w1, w2, w3, w4, w5
 
 G = 640_000
 
@@ -33,7 +33,7 @@ def test_w3_reference_90_degrees():
 
 
 def test_p1_plus_ph_is_p():
-    for sig in (w2(G, 30), w3(G, 60)):
+    for sig in (w2(G, 30), w3(G, 60), w4(G, 30), w5(G, 3072)):
         r = reference(sig)
         assert r.P1 + r.P_H == pytest.approx(r.P, abs=1e-12)
 
@@ -230,3 +230,101 @@ def test_two_channel_current_clips_with_2v8_and_works_with_less():
 def test_stage_ablation_has_all_rows():
     df = ex.stage_ablation("W1", 10000)
     assert len(df) == 8 and df.worst_err_pct_of_S.notna().all()
+
+
+# ------------------------------------------------------------------ W4 and W5
+def test_w4_half_wave_reference():
+    sig = w4(G, 0, line_ratio=0.0)
+    r = reference(sig)
+    assert sig.i.mean() == pytest.approx(1 / math.pi, abs=1e-4)      # DC part of a half-wave
+    assert r.P == pytest.approx(0.25, abs=1e-3) and r.Q1 == pytest.approx(0.0, abs=1e-6)
+    assert abs(r.P_H) < 1e-3                                         # pure sine voltage: no harmonic power
+
+
+def test_w4_shift_moves_fundamental_power():
+    r = reference(w4(G, 60, line_ratio=0.0))
+    assert r.P1 == pytest.approx(0.125, abs=1e-4) and r.Q1 == pytest.approx(0.2165, abs=1e-4)
+
+
+PANDA = pytest.importorskip("meter_sim.appliances")
+needs_files = pytest.mark.skipif(not PANDA.available(), reason="PANDA files not in data/panda")
+
+
+@needs_files
+@pytest.mark.parametrize("tp", PANDA.available())
+def test_w5_is_per_unit_and_reproducible(tp):
+    a, b = w5(G, tp), w5(G, tp)
+    assert np.array_equal(a.i, b.i) and a.n == G // 50
+    for x in (a.v, a.i):                                     # fundamental peak = 1
+        assert 2 * abs(np.fft.rfft(x)[1]) / x.size == pytest.approx(1.0, abs=1e-9)
+
+
+@needs_files
+@pytest.mark.parametrize("tp", PANDA.available())
+def test_w5_matches_the_harmonic_tables_in_the_file(tp):
+    """Our DFT of the resampled cycle agrees with the harmonic table that PANDA stores in the file."""
+    rec = PANDA.parse_panda(PANDA._find_files()[tp])
+    _, i, (v1_pk, i1_pk) = PANDA.one_cycle(tp, G)
+    assert v1_pk / math.sqrt(2) == pytest.approx(rec["v_harmonics"][1][0], rel=0.01)   # 230 V
+    assert i1_pk / math.sqrt(2) == pytest.approx(rec["i_harmonics"][1][0], rel=0.03)   # fundamental current
+    X = np.fft.rfft(i) * 2 / i.size
+    for h in (3, 5):                                         # relative size of 3rd and 5th harmonic
+        assert abs(X[h]) / abs(X[1]) == pytest.approx(
+            rec["i_harmonics"][h][0] / rec["i_harmonics"][1][0], rel=0.05, abs=0.01)
+
+
+@needs_files
+@pytest.mark.parametrize("tp", PANDA.available())
+def test_w5_true_power_is_mean_uI(tp):
+    sig = w5(G, tp)
+    r = reference(sig)
+    assert r.P == pytest.approx(np.mean(sig.v * sig.i), abs=2e-3)   # the band-limited P is close to the plain mean
+    assert r.P1 + r.P_H == pytest.approx(r.P, abs=1e-12)
+
+
+def test_missing_panda_file_gives_a_clear_error(monkeypatch):
+    PANDA.one_cycle.cache_clear()
+    monkeypatch.setattr(PANDA, "_find_files", lambda: {})
+    with pytest.raises(FileNotFoundError, match="data/panda"):
+        PANDA.one_cycle(3072, G)
+    PANDA.one_cycle.cache_clear()
+
+
+def test_a2_misses_little_in_realistic_waves_but_a3_is_exact_enough():
+    cfg = make_config("baseline")
+    for wave in ("W4", "W5"):
+        df = ex.summary(ex.sweep(cfg, wave, rates=(20000,), windows=("20ms",)))
+        a3p = df[(df.algo == "A3") & (df.quantity == "P")].worst_err_pct_of_S.iloc[0]
+        a2p = df[(df.algo == "A2") & (df.quantity == "P (fundamental used as total)")].worst_err_pct_of_S.iloc[0]
+        assert a3p < 0.05 and a2p < 0.5
+
+
+# ------------------------------------------------------------------ harmonic content (symmetry)
+def _harmonics(x):
+    n = x.size
+    amp = np.abs(np.fft.rfft(x)) * 2 / n
+    amp[0] = abs(np.fft.rfft(x)[0]) / n
+    return amp
+
+
+@pytest.mark.parametrize("sig", [w2(G, 0), w2(G, 90), w3(G, 30), w3(G, 60), w3(G, 120)])
+def test_w2_w3_have_only_odd_harmonics_and_no_dc(sig):
+    """Half-wave symmetry x(t + T/2) = -x(t) means odd harmonics only, and no DC."""
+    for x in (sig.v, sig.i):
+        half = x.size // 2
+        assert np.max(np.abs(x[:half] + x[half:])) < 1e-12
+        amp = _harmonics(x)
+        assert amp[0] < 1e-12
+        assert amp[2:200:2].max() < 1e-9            # no even harmonic up to h = 199
+
+
+@pytest.mark.parametrize("shift", [0, 30, 60, 90])
+def test_w4_has_dc_and_even_harmonics(shift):
+    sig = w4(G, shift, line_ratio=0.0)
+    half = sig.i.size // 2
+    assert np.max(np.abs(sig.i[:half] + sig.i[half:])) > 0.5     # symmetry is broken
+    amp = _harmonics(sig.i)
+    assert amp[0] == pytest.approx(1 / math.pi, abs=1e-4)        # DC part
+    assert amp[2] == pytest.approx(2 / (math.pi * 3), abs=1e-4)  # 2nd: 2/(pi (n^2 - 1)) = 0.2122
+    assert amp[4] == pytest.approx(2 / (math.pi * 15), abs=1e-4) # 4th: 0.0424
+    assert amp[3] < 1e-9 and amp[5] < 1e-9                       # odd harmonics above 1 vanish

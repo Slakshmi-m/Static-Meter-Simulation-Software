@@ -49,7 +49,7 @@ def test_error_table_filters_and_whole_table_toggle():
     shown = at.dataframe[0].value
     assert len(shown) == 6 and set(shown["Algorithm"]) == {"A1", "A2", "A3"} or len(shown) == 16
     at.toggle[0].set_value(True).run()
-    assert not at.exception and len(at.dataframe[0].value) == 240
+    assert not at.exception and len(at.dataframe[0].value) == 400
     at.toggle[0].set_value(False)
     next(s for s in at.selectbox if s.label == "Algorithm").set_value("A2").run()
     assert not at.exception and set(at.dataframe[0].value["Algorithm"]) == {"A2"}
@@ -59,3 +59,9 @@ def test_no_baseline_vs_hardware_tab():
     at = _run()
     assert [t.label for t in at.tabs] == ["Waveforms", "Error table", "Error sources",
                                            "Harmonic power", "Filter, ADC, timing"]
+
+
+def test_w5_recorded_appliances_view_runs():
+    at = _run()
+    next(sb for sb in at.sidebar.selectbox if sb.label == "Waveform").set_value("W5").run()
+    assert not at.exception and not at.error

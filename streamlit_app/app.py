@@ -17,9 +17,11 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from meter_sim import services as sv
+from meter_sim import appliances
 from meter_sim.signals import WAVES
 
 st.set_page_config(page_title="Static meter simulation", layout="wide")
+
 
 # sampling rate and window are chosen on the main screen, not in the sidebar
 STAGE_LABELS = {"signal": "Signal level", "timing": "Voltage/current timing",
@@ -58,8 +60,13 @@ for st_name in STAGE_LABELS:
 
 st.sidebar.header("Setup")
 wave = st.sidebar.selectbox("Waveform", list(WAVES), format_func=lambda w: {
-    "W1": "W1 sine, phase sweep", "W2": "W2 5th harmonic", "W3": "W3 phase-fired"}[w])
+    "W1": "W1 sine, phase sweep", "W2": "W2 5th harmonic", "W3": "W3 phase-fired",
+    "W4": "W4 half-wave rectified", "W5": "W5 recorded appliances (PANDA)"}[w])
 
+#st.sidebar.markdown(
+#    "**Baseline** = our own settings, chosen from research papers.  \n"
+#    "**Hardware** = the values given by the hardware team for their board.  \n"
+#    "Pick either one for each stage of the measurement chain.")
 c1, c2 = st.sidebar.columns(2)
 if c1.button("All baseline"):
     for k in STAGE_LABELS:
@@ -72,7 +79,7 @@ stages = {k: st.sidebar.radio(lbl, ["baseline", "hardware"], key=f"stage_{k}",
           for k, lbl in STAGE_LABELS.items()}
 
 tune: dict = {}
-with st.sidebar.expander("Fine tuning"):
+with st.sidebar.expander("Fine tuning (blank or '(from profile)' keeps the stage value)"):
     def pick(label, options, key):
         v = st.selectbox(label, [AUTO] + options, key=key)
         return None if v == AUTO else v
@@ -110,19 +117,36 @@ if tune:
 req = {"wave": wave, "stages": stages, "tune": tune}
 
 st.title("Static Meter Simulation")
+#st.caption("How far does a meter's energy reading drift from the true energy when the signal is distorted?")
+#st.write("Chain: signal on a fine reference grid -> input filter -> sampling -> ADC -> algorithm -> "
+#         "error against the true value. Errors are given in % of the true value and in % of the "
+#         "apparent power S (needed where the true value is near zero). Yardstick: +/-0.5 %.")
 
 c1, c2, c3 = st.columns([1, 1, 2])
 rate = c1.selectbox("Sampling rate (kS/s)", RATES, index=2)
 window = c2.selectbox("Window", WINDOWS)
+#c3.caption("The hardware uses 384 kS/s and a 20 ms window. 3.2, 6.4, 10 and 20 kS/s and the 0.2 s "
+#           "window are our own comparison cases. Views with one rate use the choice here; the "
+#           "error table covers all rates and windows.")
 req1 = {**req, "rate_kSps": rate, "window": window}
 
 tabs = st.tabs(["Waveforms", "Error table", "Error sources", "Harmonic power", "Filter, ADC, timing"])
 
 
+def param_label(wave_name, value):
+    """Sweep values are angles, except W5 where they are PANDA test-point numbers."""
+    return appliances.name(value) if wave_name == "W5" else value
+
+
+def fmt_param(wave_name, value):
+    return str(param_label(wave_name, value))
+
+
 def err_fig(df, ycol, title, wave_name):
     fig = go.Figure()
     for r, g in df.groupby("rate_kSps"):
-        fig.add_scatter(x=g["param"], y=g[ycol], mode="lines+markers", name=f"{r:g} kS/s")
+        fig.add_scatter(x=[param_label(wave_name, p_) for p_ in g["param"]], y=g[ycol],
+                        mode="lines+markers", name=f"{r:g} kS/s")
     fig.add_hline(y=0.5, line_dash="dot")
     fig.add_hline(y=-0.5, line_dash="dot")
     fig.update_layout(title=title, xaxis_title=WAVES[wave_name][2], yaxis_title=ycol.replace("_", " "),
@@ -133,7 +157,8 @@ def err_fig(df, ycol, title, wave_name):
 # ----------------------------------------------------------------------------- 1 waveforms
 with tabs[0]:
     param = st.select_slider(WAVES[wave][2], options=list(WAVES[wave][1]),
-                             value=WAVES[wave][1][2 if wave == "W3" else 1])
+                             value=WAVES[wave][1][2 if wave == "W3" else 1],
+                             format_func=lambda v: fmt_param(wave, v))
     w = get("waveform_view", {**req1, "param": param})
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08,
                         subplot_titles=("Voltage (per unit)", "Current (per unit)"))
@@ -143,17 +168,26 @@ with tabs[0]:
     fig.update_xaxes(title_text="time within one 50 Hz cycle (ms)", row=2, col=1)
     fig.update_layout(height=520, margin=dict(t=50, b=40))
     st.plotly_chart(fig, width="stretch")
+   # explain(f"Line = the true waveform on the reference grid. Dots = what the meter sees after the filter, "
+   #         f"sampling and ADC ({w['samples_per_cycle']} samples per 50 Hz cycle). The voltage and "
+   #         "current are shown after converting the ADC codes back to per-unit.")
     ref = w["reference"]
     m = st.columns(5)
     for col, (k, lbl) in zip(m, (("P", "P true"), ("P1", "P1 (fundamental)"), ("Q1", "Q1"),
                                  ("P_H", "P_H (harmonic)"), ("S", "S"))):
         col.metric(lbl, f"{ref[k]:.5f}")
     info = w["info"]
+    st.write(f"ADC step: {'ideal' if info['lsb'] is None else format(info['lsb'], '.5f')};  "
+             f"codes used: voltage {info['codes_v'] and round(info['codes_v'])}, "
+             f"current {info['codes_i'] and round(info['codes_i'])};  clipped samples: "
+             f"voltage {info['clipped_v']:.1%}, current {info['clipped_i']:.1%}.")
     if info["clipped_v"] or info["clipped_i"]:
         st.warning("The ADC clips this signal, so the readings are wrong by design. Lower the level "
-                   "or the voltage swing.")
+                  "or the voltage swing.")
+    #explain("Powers are per unit (fundamental peak of voltage and current = 1, so an in-phase sine "
+    #        "gives P = 0.5). P_H can be negative: a harmonic then flows back to the source.")
 
-# ----------------------------------------------------------------------------- 2 error table
+# ----------------------------------------------------------------------------- 2 error table 
 COLS = {"wave": "Waveform", "rate_kSps": "Rate (kS/s)", "window": "Window", "algo": "Algorithm",
         "quantity": "Quantity", "worst_err_pct_of_S": "Worst error (% of S)",
         "worst_err_pct": "Worst error (% of true value)"}
@@ -180,6 +214,11 @@ with tabs[1]:
             view = view[view.algo == sel_algo]
     st.caption(f"Showing {len(view)} of {len(summ)} rows.")
     st.dataframe(view[list(COLS)].rename(columns=COLS), width="stretch", hide_index=True)
+    # explain("Each row is the largest error over the whole sweep (all phase angles or firing angles). "
+    #        "'% of S' is the error as a share of the apparent power, which stays meaningful where the "
+    #        "true value is near zero; '% of true value' leaves those points out (empty = every point "
+    #        "was near zero). A1 = mean(v i); A2 = fundamental only (DFT at 50 Hz); "
+    #        "A3 = sum of harmonic powers.")
 
     st.subheader("Error along the sweep")
     pw = sel_wave if sel_wave != "All" else wave
@@ -192,6 +231,9 @@ with tabs[1]:
         sub = sub[sub.rate_kSps == float(sel_rate)]
     st.plotly_chart(err_fig(sub, "err_pct_of_S", f"{pw}, {palgo} {q}: error as % of S", pw),
                     width="stretch")
+    #explain("Dotted lines: +/-0.5 % yardstick (from the reference paper; EN 50470-3 not read). "
+    #        "Algorithm A2 compared with the total P shows the harmonic power that a fundamental-only "
+    #        "method misses.")
     st.download_button("Download full table (CSV)", long.to_csv(index=False), "errors_long.csv")
 
 # ----------------------------------------------------------------------------- 3 error sources
@@ -202,10 +244,14 @@ with tabs[2]:
     fig.update_layout(height=380, yaxis_title="worst error, % of S (A3, P)", margin=dict(t=30, b=40))
     st.plotly_chart(fig, width="stretch")
     st.dataframe(ab, hide_index=True, width="stretch")
+    #explain("A stage that raises the bar is where the error comes from. The 'sampling' row uses the "
+    #        "hardware's 384 kS/s; the others use the sampling rate chosen above the tabs. A noiseless "
+    #        "result does not depend on the window.")
 
 # ----------------------------------------------------------------------------- 4 harmonics
 with tabs[3]:
-    hp = st.select_slider("Sweep value", options=list(WAVES[wave][1]), value=WAVES[wave][1][2], key="hp")
+    hp = st.select_slider("Sweep value", options=list(WAVES[wave][1]), value=WAVES[wave][1][2], key="hp",
+                          format_func=lambda v: fmt_param(wave, v))
     ht = frame(get("harmonic_view", {**req1, "param": hp}))
     fig = go.Figure()
     fig.add_bar(x=ht["h"], y=ht["P_h true"], name="true P_h")
@@ -214,6 +260,9 @@ with tabs[3]:
                       height=380, margin=dict(t=30, b=40))
     st.plotly_chart(fig, width="stretch")
     st.dataframe(ht, hide_index=True, width="stretch")
+    #explain("P = P1 + P_H, with P_h = 1/2 Re(V_h conj(I_h)). A harmonic carries active power only if "
+    #        "both the voltage and the current contain it. W3 distorts the voltage through a 0.1 ohm "
+    #        "line impedance (placeholders 230 V, 10 A), which is why W3 has harmonic power.")
 
 # ----------------------------------------------------------------------------- 5 filter etc.
 with tabs[4]:
@@ -221,31 +270,34 @@ with tabs[4]:
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, subplot_titles=("Gain (dB)", "Phase (deg)"))
     fig.add_scatter(x=fr["f_Hz"], y=fr["gain_dB"], mode="lines", showlegend=False, row=1, col=1)
     fig.add_scatter(x=fr["f_Hz"], y=fr["phase_deg"], mode="lines", showlegend=False, row=2, col=1)
-    fig.add_vline(x=3150, line_dash="dot", annotation_text="3.15 kHz")
-    fig.update_xaxes(type="log", title_text="frequency (Hz)", row=2, col=1)
-    fig.update_layout(height=480, margin=dict(t=50, b=40))
+    fig.add_vline(x=3150, line_dash="dot", annotation_text="3.15 kHz", row="all", col=1)
+    fig.update_xaxes(type="log", showticklabels=True, row=1, col=1)
+    fig.update_xaxes(type="log", title_text="frequency (Hz)", showticklabels=True, row=2, col=1)
+    fig.update_yaxes(title_text="dB", row=1, col=1)
+    fig.update_yaxes(title_text="degrees", row=2, col=1)
+    fig.update_layout(height=520, margin=dict(t=50, b=40))
     st.subheader(f"Filter response (cutoff {fr['cutoff_Hz']:.0f} Hz)")
     st.plotly_chart(fig, width="stretch")
-    explain("Gain at 3.15 kHz decides how much of the 63rd harmonic survives; phase at 50 Hz is the "
-            "delay the filter adds (identical filters on voltage and current cancel it).")
+    #explain("Gain at 3.15 kHz decides how much of the 63rd harmonic survives; phase at 50 Hz is the "
+    #        "delay the filter adds (identical filters on voltage and current cancel it).")
 
     st.subheader("Cutoff sweep")
     st.dataframe(frame(get("cutoff_view", req1)), hide_index=True, width="stretch")
-    explain("A higher cutoff keeps more of the top harmonics but lets more out-of-band content alias "
-            "back into the band at low sampling rates.")
+    #explain("A higher cutoff keeps more of the top harmonics but lets more out-of-band content alias ")
+    #        "back into the band at low sampling rates.")
 
     st.subheader("ADC resolution sweep")
     st.dataframe(frame(get("adc_view", req1)), hide_index=True, width="stretch")
-    explain("'ideal' means no amplitude rounding. With a noiseless ADC and a full-scale-sized signal "
-            "the rounding averages out; add noise or lower the level in the sidebar to see it matter.")
+    #explain("'ideal' means no amplitude rounding. With a noiseless ADC and a full-scale-sized signal "
+    #        "the rounding averages out; add noise or lower the level in the sidebar to see it matter.")
 
     st.subheader("Timing gap between voltage and current (sensitivity study)")
     st.dataframe(frame(get("skew_view", req1)), hide_index=True, width="stretch")
-    explain("The hardware samples both channels at the same time (about 17 ns apart, negligible). "
-            "The earlier 30 us gap is kept as a sensitivity case: uncorrected, with linear "
-            "interpolation of the voltage, and with an exact DFT-based shift.")
+    #explain("The hardware samples both channels at the same time (about 17 ns apart, negligible). "
+    #        "The earlier 30 us gap is kept as a sensitivity case: uncorrected, with linear "
+    #        "interpolation of the voltage, and with an exact DFT-based shift.")
 
     st.subheader("Current level through the 97 ohm shunt (hardware signal)")
     st.dataframe(frame(get("current_view", {**req1, "rate_kSps": 384})), hide_index=True, width="stretch")
-    explain("Small currents give small shunt voltages, so few ADC codes: 75 uA rms is only about 13 "
-            "codes at the peak, 3.4 mA rms about 580.")
+    #explain("Small currents give small shunt voltages, so few ADC codes: 75 uA rms is only about 13 "
+    #        "codes at the peak, 3.4 mA rms about 580.")
